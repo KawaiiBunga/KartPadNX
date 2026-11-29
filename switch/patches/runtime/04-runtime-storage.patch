@@ -2555,7 +2555,7 @@ diff --git a/runtime/src/hle/storage/dvd.cpp b/runtime/src/hle/storage/dvd.cpp
 diff --git a/runtime/src/hle/storage/nand_async.cpp b/runtime/src/hle/storage/nand_async.cpp
 --- a/runtime/src/hle/storage/nand_async.cpp
 +++ b/runtime/src/hle/storage/nand_async.cpp
-@@ -1,513 +1,531 @@
+@@ -1,513 +1,527 @@
 -// NAND/ISFS HLE: asynchronous entry points, guest callback dispatch and the
 -// crash-safe NANDSafeOpen/NANDSafeClose shadow-write machinery.
 -//
@@ -3529,13 +3529,9 @@ diff --git a/runtime/src/hle/storage/nand_async.cpp b/runtime/src/hle/storage/na
 +
 +    // The scratch file starts as a byte-for-byte copy of the original and the guest is
 +    // positioned at offset 0, so partial writes keep the bytes they never touch.
-+    std::error_code ec;
-+    std::filesystem::copy_file(hostPath, tempPath,
-+                               std::filesystem::copy_options::overwrite_existing, ec);
-+    if (ec) {
-+        LogNandError("NANDSafeOpen", "FAILED to seed scratch file '%s' from '%s': %s",
-+                tempPath.c_str(), hostPath.c_str(), ec.message().c_str());
-+        std::remove(tempPath.c_str());
++    if (!CopyHostFile(hostPath, tempPath)) {
++        LogNandError("NANDSafeOpen", "FAILED to seed scratch file '%s' from '%s'",
++                tempPath.c_str(), hostPath.c_str());
 +        return NAND_RESULT_UNKNOWN;
 +    }
 +
@@ -3603,16 +3599,67 @@ diff --git a/runtime/src/hle/storage/nand_async.cpp b/runtime/src/hle/storage/na
 diff --git a/runtime/src/hle/storage/nand_fs.cpp b/runtime/src/hle/storage/nand_fs.cpp
 --- a/runtime/src/hle/storage/nand_fs.cpp
 +++ b/runtime/src/hle/storage/nand_fs.cpp
-@@ -208,8 +208,6 @@
+@@ -201,6 +201,41 @@
+     return g_riivolutionSaveRedirect;
+ }
+ 
++// std::filesystem::copy_file fails with ENOSYS on Horizon (newlib has neither sendfile nor
++// copy_file_range) and can leave an empty destination, so copy with stdio through a ".part" file.
++bool CopyHostFile(const std::string& source, const std::string& destination) {
++    FILE* in = std::fopen(source.c_str(), "rb");
++    if (!in) {
++        return false;
++    }
++    const std::string part = destination + ".part";
++    FILE* out = std::fopen(part.c_str(), "wb");
++    if (!out) {
++        std::fclose(in);
++        return false;
++    }
++    std::vector<char> buffer(256 * 1024);
++    bool ok = true;
++    for (size_t n; (n = std::fread(buffer.data(), 1, buffer.size(), in)) > 0;) {
++        if (std::fwrite(buffer.data(), 1, n, out) != n) {
++            ok = false;
++            break;
++        }
++    }
++    ok = ok && !std::ferror(in);
++    std::fclose(in);
++    ok = std::fclose(out) == 0 && ok;
++    // Neither Horizon's nor Windows' rename replaces an existing file.
++    if (ok) {
++        std::remove(destination.c_str());
++    }
++    ok = ok && std::rename(part.c_str(), destination.c_str()) == 0;
++    if (!ok) {
++        std::remove(part.c_str());
++    }
++    return ok;
++}
++
+ static void CloneRiivolutionSaveIfNeeded(const std::string& sourceHostPath,
+                                          const std::string& redirectedHostPath,
+                                          const RiivolutionSaveRedirect& redirect) {
+@@ -208,14 +243,9 @@
          return;
      }
  
 -    CreateParentDirectories(redirectedHostPath);
 -
-     std::error_code ec;
-     std::filesystem::copy_file(sourceHostPath, redirectedHostPath,
-                                std::filesystem::copy_options::skip_existing, ec);
-@@ -244,6 +242,7 @@
+-    std::error_code ec;
+-    std::filesystem::copy_file(sourceHostPath, redirectedHostPath,
+-                               std::filesystem::copy_options::skip_existing, ec);
+-    if (ec) {
+-        LogNandWarning("RiivolutionSave", "WARNING: failed to clone '%s' -> '%s': %s",
+-                       sourceHostPath.c_str(), redirectedHostPath.c_str(), ec.message().c_str());
++    if (!CopyHostFile(sourceHostPath, redirectedHostPath)) {
++        LogNandWarning("RiivolutionSave", "WARNING: failed to clone '%s' -> '%s'",
++                       sourceHostPath.c_str(), redirectedHostPath.c_str());
+     }
+ }
+ 
+@@ -244,6 +274,7 @@
      }
  
      outHostPath = redirected.string();
@@ -3620,6 +3667,19 @@ diff --git a/runtime/src/hle/storage/nand_fs.cpp b/runtime/src/hle/storage/nand_
      CloneRiivolutionSaveIfNeeded(BuildHostNandPath(absoluteWiiPath), outHostPath, redirect);
      return true;
  }
+diff --git a/runtime/src/hle/storage/nand_internal.h b/runtime/src/hle/storage/nand_internal.h
+--- a/runtime/src/hle/storage/nand_internal.h
++++ b/runtime/src/hle/storage/nand_internal.h
+@@ -100,6 +100,9 @@
+ // component, i.e. there was nothing to create.
+ bool CreateParentDirectories(const std::string& path);
+ 
++// Copy `source` to `destination`, replacing it. A failed copy leaves no destination behind.
++bool CopyHostFile(const std::string& source, const std::string& destination);
++
+ bool SeedFaceLibResource(const std::string& hostPath);
+ bool IsFaceLibResourcePath(const char* path);
+ 
 diff --git a/runtime/src/hle/storage/riivolution.cpp b/runtime/src/hle/storage/riivolution.cpp
 --- a/runtime/src/hle/storage/riivolution.cpp
 +++ b/runtime/src/hle/storage/riivolution.cpp
@@ -4335,7 +4395,7 @@ diff --git a/runtime/src/hle/storage/riivolution.cpp b/runtime/src/hle/storage/r
 diff --git a/runtime/src/system_bridge.cpp b/runtime/src/system_bridge.cpp
 --- a/runtime/src/system_bridge.cpp
 +++ b/runtime/src/system_bridge.cpp
-@@ -1,688 +1,716 @@
+@@ -1,688 +1,729 @@
 -#include "system_bridge.h"
 -
 -#include <cctype>
@@ -5028,6 +5088,7 @@ diff --git a/runtime/src/system_bridge.cpp b/runtime/src/system_bridge.cpp
 +
 +#include <cctype>
 +#include <cstdio>
++#include <cstring>
 +#include <fstream>
 +#include <iomanip>
 +#include <iostream>
@@ -5323,6 +5384,18 @@ diff --git a/runtime/src/system_bridge.cpp b/runtime/src/system_bridge.cpp
 +    PrintGuestValue(os, "r18", cpu->gpr[18]);
 +    PrintGuestValue(os, "r26", cpu->gpr[26]);
 +    PrintGuestValue(os, "r27", cpu->gpr[27]);
++    os << std::endl;
++
++    // Floating-point state for failed range checks (nw4r's AcosIdx warning leaves its argument in f31).
++    os << "[runtime] Guest FPRs:";
++    for (const int i : {0, 1, 2, 3, 4, 29, 30, 31}) {
++        uint64_t bits = 0;
++        std::memcpy(&bits, &cpu->fpr[i].d, sizeof(bits));
++        char text[64];
++        std::snprintf(text, sizeof(text), " f%d=%.9g(%016llx)", i, cpu->fpr[i].d,
++                      static_cast<unsigned long long>(bits));
++        os << text;
++    }
 +    os << std::endl;
 +
 +    if (active != 0 && active != cpu->pc) {

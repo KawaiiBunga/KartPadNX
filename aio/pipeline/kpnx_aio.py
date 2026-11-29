@@ -53,7 +53,7 @@ BASE_FUNCTION_COUNT = 29065
 ENTRY = '0x800060A4'
 TRANSFORM_PASSES = ('inject-scene-register-boundary', 'inject-archive-wait-checkpoint',
                     'inject-archive-call-boundary', 'fix-rr-menu-model-flow', 'inject-globe-scene-boundary',
-                    'fix-rr-lr-skip-calls', 'inline-leaf-calls')
+                    'fix-rr-lr-skip-calls', 'inline-leaf-calls', 'elide-call-lr-stores')
 FETCH_DEPS = ('fmt', 'imgui', 'sqlite3', 'tracy', 'xxhash', 'zstd')
 PROFILES = {
     'base': {'build': 'build/switch-fullapp', 'translation': 'private/self-build/translation',
@@ -897,6 +897,47 @@ def transform(run, profile):
     if p['cpu_rewrites']:
         # Last: the passes above match the translator's original access text.
         run.python('flat-guest-displacement.py', tr / 'build_shards')
+    keep_unchanged_mtimes(tr / 'build_shards', shard_build_key(run.ws, profile))
+
+
+# Shard mtimes across retranslations. The passes above edit the shards in place, so the translator's own
+# unchanged-check never matches and every retranslation (each Retro Rewind update) gave every shard a new
+# mtime: ninja recompiled all of them. configure_and_build records each shard's hash and mtime as compiled;
+# after the next translation, a shard with the same hash gets that mtime back and is not recompiled.
+# shortcut: a compile run by hand in the build folder (not through configure_and_build) is not recorded; after
+# editing shards by hand, build through retranslate.py --build or delete shard-mtimes.json.
+
+def shard_build_key(ws, profile):
+    """What the shard objects depend on that ninja does not see: the PGO profiles' contents. A new toolkit
+    replaces the whole work folder, the record included."""
+    name = pgo_name(ws, profile)
+    files = [ws / 'private/pgo' / (name + ext) for ext in ('.extbin', '.profdata', '.order.ld')] if name else []
+    return '|'.join(f'{f.name}:{sha256_file(f)}' for f in files if f.is_file())
+
+
+def _shard_files(shards):
+    return sorted(p for p in shards.rglob('*') if p.suffix in ('.cpp', '.h', '.inc') and p.is_file())
+
+
+def record_shard_mtimes(shards, key):
+    files = {p.relative_to(shards).as_posix(): [sha256_file(p), p.stat().st_mtime_ns] for p in _shard_files(shards)}
+    (shards / 'shard-mtimes.json').write_text(json.dumps({'key': key, 'files': files}), encoding='utf-8')
+
+
+def keep_unchanged_mtimes(shards, key):
+    try:
+        old = json.loads((shards / 'shard-mtimes.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return
+    previous = old.get('files', {}) if old.get('key') == key else {}
+    paths = _shard_files(shards)
+    kept = 0
+    for path in paths:
+        entry = previous.get(path.relative_to(shards).as_posix())
+        if entry and entry[0] == sha256_file(path):
+            os.utime(path, ns=(entry[1], entry[1]))
+            kept += 1
+    log(f'shards: {kept:,} of {len(paths):,} unchanged since the last build (not recompiled)')
 
 
 def configure_seed(run, bdir):
@@ -974,6 +1015,7 @@ def configure_and_build(run, profile, jobs):
     bdir = ws / p['build']
     llvm = t.llvm / 'bin'
     run.python('integrate-deko.py')
+    record_shard_mtimes(ws / p['translation'] / 'build_shards', shard_build_key(ws, profile))
     cmd = cmake_configure_cmd(run, profile, bdir, ws / p['translation'])
     cmd += configure_seed(run, bdir)
     # Game-independent libraries compiled once by make-prebuilt.py; only the translated game

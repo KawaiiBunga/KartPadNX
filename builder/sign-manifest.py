@@ -67,6 +67,21 @@ def generate_key(key_path):
         f.write(pub)
     print(f"==> Wrote private seed {key_path} and public key {pub_path}")
     print(f"    Public key: {pub.hex()}")
+    return pub
+
+
+def write_header(header_path: str, pub: bytes) -> None:
+    """Pins pub as kReleasePublicKey in release_key.h (the bytes only; the rest of the file stays)."""
+    with open(header_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    rows = ",\n".join("    " + ", ".join(f"0x{b:02x}" for b in pub[i:i + 8]) for i in range(0, 32, 8))
+    new, n = re.subn(r'(kReleasePublicKey\[32\]\s*=\s*\{)[^}]+(\})', lambda m: f"{m.group(1)}\n{rows}\n{m.group(2)}", content)
+    if n != 1:
+        raise ValueError(f"Could not find kReleasePublicKey array in {header_path}")
+    with open(header_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new)
+    assert load_public_key_from_header(header_path) == pub
+    print(f"==> Pinned it in {header_path}")
 
 
 def main():
@@ -86,11 +101,15 @@ def main():
                         help="Raw 32-byte public key to verify against instead of release_key.h (test keys only)")
     parser.add_argument("--gen-key", metavar="KEY", default=None,
                         help="Generate a test key pair (KEY and KEY.pub) and exit")
+    parser.add_argument("--write-header", action="store_true",
+                        help="With --gen-key: make it the release key, pinned in release_key.h")
 
     args = parser.parse_args()
 
     if args.gen_key:
-        generate_key(args.gen_key)
+        pub = generate_key(args.gen_key)
+        if args.write_header:
+            write_header(default_header, pub)
         return
     if not args.manifest:
         parser.error("manifest is required unless --gen-key is given")

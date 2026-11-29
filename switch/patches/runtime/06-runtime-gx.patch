@@ -563,7 +563,7 @@ diff --git a/runtime/src/hle/gx/gx_cp_decode.h b/runtime/src/hle/gx/gx_cp_decode
 diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 --- a/runtime/src/hle/gx/gx_dl.cpp
 +++ b/runtime/src/hle/gx/gx_dl.cpp
-@@ -1,1544 +1,2114 @@
+@@ -1,1544 +1,2120 @@
 -#include "gx_internal.h"
 -#include "gx_stream_common.h"
 -#include "gx_cp_decode.h"
@@ -2144,7 +2144,10 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// Small display lists dominate the in-race call count. Cache them as well, but
 +// cap both individual entries and aggregate copied command bytes so malformed
 +// guest input cannot turn this optimization into unbounded host allocation.
-+constexpr uint32_t kDlScanCacheMaxEntryBytes = 64u * 1024u;
++// KartPad: whole level-geometry lists, which nsmbw-nx measured rescanned every frame at a 64 KiB cap. A list
++// whose flattened copy exceeds kDlScanCacheMaxStoredEntryBytes is still not stored, so the aggregate cap holds.
++constexpr uint32_t kDlScanCacheMaxEntryBytes = 1024u * 1024u;
++constexpr size_t kDlScanCacheMaxStoredEntryBytes = 64u * 1024u;
 +constexpr size_t kDlScanCacheMaxEntries = 8192;
 +constexpr size_t kDlScanCacheMaxStoredBytes = 8u * 1024u * 1024u;
 +
@@ -2949,6 +2952,9 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +    size_t replacedBytes = replacing ? DlScanCacheRecordBytes(old->second) : 0;
 +    const size_t incomingBytes = static_cast<size_t>(flattenedBytes) +
 +                                 cpWrites.size() * sizeof(DlCpWrite);
++    if (incomingBytes > kDlScanCacheMaxStoredEntryBytes) {
++        return;
++    }
 +    if ((!replacing && s_cache.entries.size() >= kDlScanCacheMaxEntries) ||
 +        s_cache.storedCommandBytes - replacedBytes + incomingBytes > kDlScanCacheMaxStoredBytes) {
 +        s_cache.entries.clear();

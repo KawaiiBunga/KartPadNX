@@ -1,0 +1,2899 @@
+diff --git a/translator/src/Translator.Cli/Program.cs b/translator/src/Translator.Cli/Program.cs
+index 8f898e3..94a946a 100644
+--- a/translator/src/Translator.Cli/Program.cs
++++ b/translator/src/Translator.Cli/Program.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Buffers.Binary;
+ using System.Collections.Generic;
+ using System.Diagnostics;
+@@ -946,6 +946,7 @@ int RunTranslateRecursive(string[] argsTail)
+                     $"[translator] Mod-overridable direct-call targets: {modOverridableCallTargets.Count:N0} " +
+                     "function(s) keep the full residency boundary.");
+             }
++            IReadOnlyDictionary<uint, uint> preservedNonvolatileGprs;
+             {
+                 // Nonvolatile GPRs each body provably returns unchanged: callers skip their post-call
+                 // reload (docs/TRANSLATOR-PLAN-B73.md W1/W2).
+@@ -955,12 +956,22 @@ int RunTranslateRecursive(string[] argsTail)
+                     modOverridableCallTargets,
+                     new HashSet<uint>(),
+                     new HashSet<uint>());
+-                var preservedGprs = GuestNonvolatilePreservationAnalyzer.Analyze(
+-                    canonicalGuestFunctions, preservationPolicy);
++                // KartPad: also which r14-r31 entry values each body uses, so callers need not publish the rest.
++                var preservedGprs = GuestNonvolatilePreservationAnalyzer.AnalyzeWithConsumption(
++                    canonicalGuestFunctions, preservationPolicy, out var nonvolatileConsumption);
++                preservedNonvolatileGprs = preservedGprs;
++                GuestNonvolatileConsumption.Install(nonvolatileConsumption);
+                 var reloadExemptions = GuestNonvolatilePreservation.BuildExemptions(
+                     canonicalGuestFunctions.Keys.Concat(nativeGuestEffects.Contracts.Keys).Distinct(),
+                     preservedGprs, preservationPolicy);
+                 GuestNonvolatilePreservation.Install(reloadExemptions);
++                var unpublishable = nonvolatileConsumption.Count(static pair =>
++                    GuestNonvolatileConsumption.UnpublishedAcrossCall(pair.Key) != 0);
++                Console.WriteLine(
++                    $"[translator] Nonvolatile use: callers may keep r14-r31 unpublished across {unpublishable:N0} of " +
++                    $"{nonvolatileConsumption.Count:N0} callee(s); " +
++                    $"{nonvolatileConsumption.Count(static pair => pair.Value != 0):N0} use an entry value; " +
++                    $"elision {(GuestNonvolatileConsumption.Enabled ? "on" : "off (KARTPAD_NV_FLUSH_ELISION=0)")}.");
+                 if (outputMetadataPath is not null)
+                 {
+                     GuestNonvolatilePreservation.Write(
+@@ -984,6 +995,80 @@ int RunTranslateRecursive(string[] argsTail)
+                 if (Environment.GetEnvironmentVariable("KARTPAD_PRESERVATION_REPORT_ONLY") == "1")
+                     return 0;
+             }
++            {
++                // KartPad: a return need not write back the volatile registers no caller reads after the call.
++                // A function a mod can replace keeps the full write-back, like its residency boundary.
++                // What code reads after an indirect call concerns only the functions an indirect call can reach.
++                // KARTPAD_ADDRESS_TAKEN=0: every function counts as reachable.
++                HashSet<uint>? addressTaken = null;
++                if (Environment.GetEnvironmentVariable("KARTPAD_ADDRESS_TAKEN") != "0")
++                {
++                    addressTaken = GuestAddressTaken.Find(image.Value.Memory, image.Value.MemoryBase,
++                        canonicalGuestFunctions.Keys.ToHashSet(), canonicalGuestFunctions.Values,
++                        translatedFunctionEnds.Select(static pair => (pair.Key, pair.Value)));
++                    Console.WriteLine($"[translator] Address-taken: {addressTaken.Count:N0} of {canonicalGuestFunctions.Count:N0} function(s) " +
++                                      "can be reached by an indirect call.");
++                }
++                Func<uint, bool>? reachableIndirectly = addressTaken is null ? null : addressTaken.Contains;
++                var writeBack = GuestReturnWriteBackAnalyzer.Analyze(canonicalGuestFunctions, guestAbiContracts,
++                    addressTaken: reachableIndirectly);
++                var returnDead = new Dictionary<uint, GuestStateMask>();
++                foreach (var address in canonicalGuestFunctions.Keys)
++                {
++                    if (modOverridableCallTargets.Contains(address)) continue;
++                    // Only what the function may write: the table then also tells translate-mod which leftovers exist.
++                    var dead = GuestReturnWriteBackAnalyzer.DeadAtReturn(writeBack, address, reachableIndirectly)
++                        .Intersect(GuestStateMask.FromContractWrites(guestAbiContracts[address]));
++                    // r14-r31 the body provably returns with their entry values: CpuContext still holds those when
++                    // the body never published them (the residency checks that), so callers find them there.
++                    if (GuestNonvolatileConsumption.Enabled)
++                        dead = dead with { Gpr = dead.Gpr | (preservedNonvolatileGprs.GetValueOrDefault(address) &
++                                                             GuestNonvolatilePreservationAnalyzer.ConsumableGprMask) };
++                    if (!dead.IsEmpty) returnDead[address] = dead;
++                }
++                GuestReturnWriteBack.Install(returnDead);
++                if (outputMetadataPath is not null)
++                {
++                    GuestReturnWriteBack.Write(
++                        Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outputMetadataPath))!, GuestReturnWriteBack.FileName),
++                        returnDead, writeBack, addressTaken);
++                }
++                // KartPad: the volatile registers each body reads before writing, so a caller need not publish the
++                // others before calling it when it does not read them after the call (GuestVolatileUse).
++                // The empty sets are exact: only translate-mod has LR-continuation or non-returning targets.
++                var volatilePolicy = new GuestPreservationCallPolicy(
++                    guestAbiContracts,
++                    nativeGuestEffects.Contracts.Keys.ToHashSet(),
++                    modOverridableCallTargets,
++                    new HashSet<uint>(),
++                    new HashSet<uint>());
++                var volatileUses = GuestVolatileUseAnalyzer.Analyze(canonicalGuestFunctions, volatilePolicy);
++                var exitDead = new Dictionary<uint, GuestStateMask>();
++                foreach (var address in canonicalGuestFunctions.Keys)
++                    if (!modOverridableCallTargets.Contains(address))
++                        exitDead[address] = GuestReturnWriteBackAnalyzer.DeadAtReturn(writeBack, address, reachableIndirectly);
++                GuestVolatileUse.Install(volatileUses, exitDead, volatilePolicy);
++                var tracked = GuestVolatileUseAnalyzer.Tracked;
++                Console.WriteLine(
++                    $"[translator] Volatile use: {volatileUses.Count(pair => pair.Value.Intersect(tracked) == tracked):N0} of " +
++                    $"{volatileUses.Count:N0} function(s) may read every volatile register, " +
++                    $"{volatileUses.Count(static pair => pair.Value.Cr == 0):N0} no CR field, " +
++                    $"{volatileUses.Count(static pair => (pair.Value.Gpr & 0x1801u) == 0):N0} none of r0/r11/r12; " +
++                    $"flush elision {(GuestVolatileUse.Enabled ? "on" : "off (KARTPAD_VOLATILE_FLUSH_ELISION=0)")}.");
++                var droppedRegisters = returnDead.Values.Sum(static mask =>
++                    BitOperations.PopCount(mask.Gpr) + BitOperations.PopCount(mask.Fpr) + (mask.Ctr ? 1 : 0));
++                Console.WriteLine(
++                    $"[translator] Return write-back: {returnDead.Count:N0} of {canonicalGuestFunctions.Count:N0} function(s) " +
++                    $"may leave {droppedRegisters:N0} register(s) unpublished; {writeBack.Evidence.Count:N0} call site(s) " +
++                    $"read one after the call, after indirect calls: " +
++                    $"{(writeBack.IndirectDemand.IsEmpty ? "none" : GuestReturnWriteBackAnalyzer.Describe(writeBack.IndirectDemand))}; " +
++                    $"trimming {(GuestReturnWriteBack.Enabled ? "on" : "off (KARTPAD_RETURN_TRIM=0)")}.");
++                if (Environment.GetEnvironmentVariable("KARTPAD_RETURN_TRIM_REPORT") is { Length: > 0 } trimReportPath)
++                    File.WriteAllLines(trimReportPath, writeBack.Evidence);
++                LogPhase("return write-back");
++                if (Environment.GetEnvironmentVariable("KARTPAD_RETURN_TRIM_REPORT_ONLY") == "1")
++                    return 0;
++            }
+             var directlyCalledGuestFunctions = localGuestAbiContracts.Values
+                 .SelectMany(static contract => contract.DirectCallTargets)
+                 .Where(localGuestAbiContracts.ContainsKey)
+@@ -1048,7 +1133,7 @@ int RunTranslateRecursive(string[] argsTail)
+                         !localGuestAbiContracts[address].HasFullSynchronizationFence &&
+                         GuestStateLivenessAnalyzer.CanDeconstructWithoutContext(canonicalGuestFunctions[address]) &&
+                         (!directlyCalledGuestFunctions.Contains(address) ||
+-                         (StateFreeInputValueCount(PlannedStateFreeContract(address)) <= 4 &&
++                         (StateFreeInputValueCount(PlannedStateFreeContract(address)) <= CxxLinearCodeGenerator.StateFreeInputBudget &&
+                           StateFreeOutputValueCount(PlannedStateFreeContract(address)) <= 2)))
+                 })
+                 .Where(static item => item.eligible)
+@@ -1305,7 +1390,7 @@ int RunTranslateRecursive(string[] argsTail)
+                         GqrPossibleWriteMask = (byte)(publicContract.GqrPossibleWriteMask & output.Gqr),
+                         HidPossibleWriteMask = (byte)(publicContract.HidPossibleWriteMask & output.Hid)
+                     };
+-                    if (StateFreeInputValueCount(specializedContract) > 4 ||
++                    if (StateFreeInputValueCount(specializedContract) > CxxLinearCodeGenerator.StateFreeInputBudget ||
+                         StateFreeOutputValueCount(specializedContract) > 2 ||
+                         irInstructionCounts[target] > 96 ||
+                         specializedContract == stateFreeAbiContracts[target])
+@@ -1658,6 +1743,15 @@ int RunTranslateModCore(string[] argsTail, string? outputDirectoryOverride)
+         GuestNonvolatilePreservation.Install(modReloadExemptions);
+         Console.WriteLine($"[translator] Nonvolatile reload exemptions loaded for {modReloadExemptions.Count:N0} base target(s).");
+     }
++    // What base returns leave unpublished, to check the mod's own code against (it is never trimmed itself).
++    if (GuestReturnWriteBack.TryRead(Path.Combine(
++            Path.GetDirectoryName(Path.GetFullPath(baseTranslationOutputMetadataPath))!,
++            GuestReturnWriteBack.FileName)) is { } baseReturnWriteBack)
++    {
++        GuestReturnWriteBack.Install(baseReturnWriteBack);
++        GuestReturnWriteBack.BaseFunctionsDirectory = Path.Combine(
++            Path.GetDirectoryName(Path.GetFullPath(baseTranslationOutputMetadataPath))!, "functions");
++    }
+     // The base translation bakes mod-safety decisions (leaf-inlining blocks, residency fences)
+     // around the patch set it knew about; a base tree that never saw this Code.pul can splice
+     // mod-patched callee bodies inline, silently running vanilla code where the mod's hooks must
+@@ -2285,6 +2379,7 @@ int EmitModCpp(
+     var unresolved = new List<string>();
+     var translated = 0;
+     var baseFunctions = new BaseFunctionIndex(baseManifest.Functions);
++    GuestReturnWriteBack.ContainingBaseFunction = address => baseFunctions.FindContaining(address)?.Start;
+     var knownFunctionEntryPoints = baseManifest.Functions
+         .Select(f => f.Start)
+         .Concat(kamekFunctionStarts.Select(s => s.Address))
+@@ -2617,7 +2712,12 @@ int EmitModCpp(
+     }
+ 
+     DrainDiscoveredContinuations();
+-
++    // KartPad: with every mod body known, put back the base write-backs mod code still reads. Base functions the
++    // mod can call indirectly include those its own image and constants point at.
++    GuestReturnWriteBack.AddModAddressTaken(modImage.Memory, modImage.MemoryBase,
++        baseManifest.Functions.Select(static function => function.Start).ToHashSet(),
++        baseManifest.Functions.Select(static function => (function.Start, function.End)));
++    GuestReturnWriteBack.CheckModCode();
+ 
+     TranslationSourceBundle.Write(
+         Path.Combine(outDir, "translated_sources.bin"),
+diff --git a/translator/src/Translator.Core/Analysis/GuestAddressTaken.cs b/translator/src/Translator.Core/Analysis/GuestAddressTaken.cs
+new file mode 100644
+index 0000000..59fb899
+--- /dev/null
++++ b/translator/src/Translator.Core/Analysis/GuestAddressTaken.cs
+@@ -0,0 +1,99 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using Translator.Core.Ir;
++
++namespace Translator.Core.Analysis;
++
++/// <summary>
++/// KartPad: the functions an indirect call can reach. A function is address-taken when its entry address appears
++/// as an aligned big-endian word anywhere in the loaded image (vtables, callback tables, any data, even code that
++/// happens to match), or as a constant some translated body builds (lis/addi, lis/ori, a plain immediate). That
++/// is a superset of every pointer the game can form; everything else is only ever called directly, so a register
++/// some code reads after an indirect call (GuestReturnWriteBackAnalyzer's indirect demand) only concerns these.
++/// </summary>
++public static class GuestAddressTaken
++{
++    /// <summary>
++    /// Entries of <paramref name="starts"/> whose address the image or a body's constants hold. Words inside the
++    /// <paramref name="code"/> ranges (start, end) are instructions, not pointers: an lwz encodes as 0x80xxxxxx and
++    /// often equals some function's address. The bodies' constants cover what code builds.
++    /// </summary>
++    public static HashSet<uint> Find(
++        byte[] memory, uint memoryBase, IReadOnlySet<uint> starts, IEnumerable<IrFunction> bodies,
++        IEnumerable<(uint Start, uint End)>? code = null)
++    {
++        var ranges = (code ?? Array.Empty<(uint, uint)>()).Where(static range => range.End > range.Start)
++            .OrderBy(static range => range.Start).ToArray();
++        var taken = new HashSet<uint>();
++        var next = 0;
++        for (var offset = 0; offset + 4 <= memory.Length; offset += 4)
++        {
++            var address = unchecked(memoryBase + (uint)offset);
++            while (next < ranges.Length && ranges[next].End <= address) ++next;
++            if (next < ranges.Length && ranges[next].Start <= address) continue;
++            var word = (uint)(memory[offset] << 24 | memory[offset + 1] << 16 | memory[offset + 2] << 8 | memory[offset + 3]);
++            if (starts.Contains(word)) taken.Add(word);
++        }
++        foreach (var body in bodies) AddConstants(body, starts, taken);
++        return taken;
++    }
++
++    /// <summary>Function entries among the constants <paramref name="body"/> forms, block by block.</summary>
++    public static void AddConstants(IrFunction body, IReadOnlySet<uint> starts, ISet<uint> taken)
++    {
++        foreach (var block in body.Blocks)
++        {
++            var known = new Dictionary<string, uint>(StringComparer.Ordinal);
++            void Note(uint value)
++            {
++                if (starts.Contains(value)) taken.Add(value);
++            }
++            uint? Value(IrValue value) =>
++                value.Constant is long constant ? unchecked((uint)constant)
++                : value.RegisterName is { } name && known.TryGetValue(name, out var held) ? held
++                : null;
++            foreach (var instruction in block.Instructions)
++            {
++                foreach (var value in Immediates(instruction)) Note(value);
++                uint? result = instruction switch
++                {
++                    IrAssign assign => Value(assign.Value),
++                    IrBinary { Op: "add" or "or" or "sub" or "xor" } binary when Value(binary.Left) is { } left && Value(binary.Right) is { } right =>
++                        binary.Op switch
++                        {
++                            "add" => unchecked(left + right),
++                            "sub" => unchecked(left - right),
++                            "or" => left | right,
++                            _ => left ^ right
++                        },
++                    _ => null
++                };
++                foreach (var defined in IrRegisterDataFlow.Definitions(instruction)) known.Remove(defined);
++                if (result is { } produced && instruction is IrAssign or IrBinary)
++                {
++                    var destination = instruction is IrAssign a ? a.Destination : ((IrBinary)instruction).Destination;
++                    known[destination] = produced;
++                    Note(produced);
++                }
++            }
++        }
++    }
++
++    private static IEnumerable<uint> Immediates(IrInstruction instruction)
++    {
++        switch (instruction)
++        {
++            case IrAssign { Value.Constant: long value }: yield return unchecked((uint)value); break;
++            case IrBinary binary:
++                if (binary.Left.Constant is long left) yield return unchecked((uint)left);
++                if (binary.Right.Constant is long right) yield return unchecked((uint)right);
++                break;
++            case IrCall call:
++                foreach (var argument in call.Arguments)
++                    if (argument.Constant is long constant) yield return unchecked((uint)constant);
++                break;
++            case IrStore { Source.Constant: long stored }: yield return unchecked((uint)stored); break;
++        }
++    }
++}
+diff --git a/translator/src/Translator.Core/Analysis/GuestHelperEffectCatalog.cs b/translator/src/Translator.Core/Analysis/GuestHelperEffectCatalog.cs
+index 7b75f9d..1dbf5e3 100644
+--- a/translator/src/Translator.Core/Analysis/GuestHelperEffectCatalog.cs
++++ b/translator/src/Translator.Core/Analysis/GuestHelperEffectCatalog.cs
+@@ -86,7 +86,7 @@ public static class GuestHelperEffectCatalog
+         "PPC_LoadHalfwordByteReverse", "PPC_LoadWordByteReverse",
+         "PPC_StoreHalfwordByteReverse", "PPC_StoreWordByteReverse", "PPC_Stfiwx",
+         "PPC_Fsel", "PPC_PsAbs", "PPC_PsMerge00", "PPC_PsMerge01", "PPC_PsMerge10",
+-        "PPC_PsMerge11", "PPC_PsNabs", "PPC_PsNeg", "PPC_PsSel",
++        "PPC_PsMerge11", "PPC_PsMr", "PPC_PsNabs", "PPC_PsNeg", "PPC_PsSel",
+         "PPC_Mftb", "PPC_Mftbu", "PPC_TrapWord"
+     };
+     private static readonly string[] FpscrReadWriteHelpers =
+diff --git a/translator/src/Translator.Core/Analysis/GuestNonvolatilePreservationAnalyzer.cs b/translator/src/Translator.Core/Analysis/GuestNonvolatilePreservationAnalyzer.cs
+index 78ae0ec..4f086d5 100644
+--- a/translator/src/Translator.Core/Analysis/GuestNonvolatilePreservationAnalyzer.cs
++++ b/translator/src/Translator.Core/Analysis/GuestNonvolatilePreservationAnalyzer.cs
+@@ -147,6 +147,292 @@ public static class GuestNonvolatilePreservationAnalyzer
+         return summaries.ToDictionary(static pair => pair.Key, static pair => pair.Value.PreservedMask);
+     }
+ 
++    /// <summary>r14-r31: the nonvolatile GPRs a caller can keep out of CpuContext across a call.</summary>
++    public const uint ConsumableGprMask = 0xFFFFC000u;
++
++    /// <summary>
++    /// KartPad: preserved masks as <see cref="Analyze"/>, plus, per function, the r14-r31 whose ENTRY value it
++    /// may use for anything but saving it to its own frame and restoring it: arithmetic, an address, a compare,
++    /// a store outside its frame, an argument or return register, or handing it on unchanged to a callee that
++    /// uses it. A caller need not publish a register to CpuContext before calling a function that preserves it
++    /// and does not use it (the callee only saves and restores whatever CpuContext holds).
++    ///
++    /// Callees count by what they use: translated ones through their own entry (a least fixed point, from
++    /// nothing used), natives through their contract's reads (all of them when fenced or non-EABI), thunks
++    /// as saves. Mod-overridable, LR-continuation and non-returning callees, unknown targets and functions this
++    /// analysis cannot model use everything. An indirect call or jump is assumed to follow the EABI: it uses
++    /// the argument registers r3-r10 and no nonvolatile one (the assumption reload elision already makes).
++    /// </summary>
++    /// <summary>KartPad: marker of a nonvolatile write-back left out before a call (the builder may restore it).</summary>
++    public const string UnpublishedMarker = "// kp-nv: ";
++
++    public static IReadOnlyDictionary<uint, uint> AnalyzeWithConsumption(
++        IReadOnlyDictionary<uint, IrFunction> functions,
++        GuestPreservationCallPolicy policy,
++        out IReadOnlyDictionary<uint, uint> consumes)
++    {
++        var summaries = AnalyzeSummaries(functions, policy);
++        var addresses = functions.Keys.OrderBy(static address => address).ToArray();
++        var uses = new UseFacts[addresses.Length];
++        var parallel = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
++        Parallel.For(0, addresses.Length, parallel, index =>
++        {
++            try
++            {
++                uses[index] = CollectUses(functions[addresses[index]], summaries, policy);
++            }
++            catch (Exception exception) when (exception is Unanalyzable or OverflowException)
++            {
++                uses[index] = UseFacts.Everything;
++            }
++        });
++
++        var result = new Dictionary<uint, uint>(addresses.Length);
++        foreach (var address in addresses) result[address] = 0;
++        bool changed;
++        do
++        {
++            changed = false;
++            for (var index = 0; index < addresses.Length; ++index)
++            {
++                var facts = uses[index];
++                var mask = facts.Local;
++                foreach (var (target, pairs) in facts.Calls)
++                {
++                    var used = CalleeUse(target, result, policy);
++                    foreach (var (held, entry) in pairs)
++                        if ((used & (1u << held)) != 0) mask |= 1u << entry;
++                }
++                mask &= ConsumableGprMask;
++                if (mask == result[addresses[index]]) continue;
++                result[addresses[index]] |= mask;
++                changed = true;
++            }
++        } while (changed);
++
++        if (Environment.GetEnvironmentVariable("KARTPAD_NV_DEBUG") is { Length: > 0 } debugPath)
++        {
++            var lines = new List<string>();
++            for (var index = 0; index < addresses.Length; ++index)
++            {
++                if (result[addresses[index]] == 0) continue;
++                var facts = uses[index];
++                var why = new List<string>();
++                if (facts.Local != 0) why.Add($"local {facts.Local & ConsumableGprMask:X8}");
++                foreach (var (target, pairs) in facts.Calls)
++                {
++                    var used = CalleeUse(target, result, policy);
++                    var got = 0u;
++                    foreach (var (held, entryRegister) in pairs) if ((used & (1u << held)) != 0) got |= 1u << entryRegister;
++                    if ((got & ConsumableGprMask) != 0) why.Add($"call {target:X8} {got & ConsumableGprMask:X8}");
++                }
++                lines.Add($"{addresses[index]:X8} {result[addresses[index]]:X8} {string.Join("; ", why.Take(6))}");
++            }
++            System.IO.File.WriteAllLines(debugPath, lines);
++        }
++        consumes = result;
++        return summaries.ToDictionary(static pair => pair.Key, static pair => pair.Value.PreservedMask);
++    }
++
++    /// <summary>GPRs a call to <paramref name="target"/> may use as inputs (see <see cref="AnalyzeWithConsumption"/>).</summary>
++    private static uint CalleeUse(uint target, IReadOnlyDictionary<uint, uint> consumes, GuestPreservationCallPolicy policy)
++    {
++        if (policy.LrContinuationTargets.Contains(target) || policy.NonReturningTargets.Contains(target) ||
++            policy.ModOverridableTargets.Contains(target))
++            return uint.MaxValue;
++        policy.Contracts.TryGetValue(target, out var contract);
++        var reads = contract is not null && !contract.HasFullSynchronizationFence ? contract.GprReadBeforeWriteMask : uint.MaxValue;
++        // Natives read r14-r31 only to save them (the scan of runtime/src for gpr[14..31] found diagnostics and
++        // OSLoadContext); a fence there means "may suspend or run guest code", whose code is EABI. Natives that
++        // replace a translated function at link time (__wrap_) are not known here: the builder publishes the
++        // registers again before calls to them (builder/elide-call-lr-stores.py).
++        if (policy.NativeTargets.Contains(target))
++            return policy.NonEabiNativeTargets.Contains(target) ? uint.MaxValue : reads & ~ConsumableGprMask;
++        if (!consumes.TryGetValue(target, out var nonvolatile)) return uint.MaxValue;
++        // A translated contract counts the prologue's saves of r14-r31 as reads; its own analysis replaces them.
++        return (reads & ~ConsumableGprMask) | nonvolatile;
++    }
++
++    private sealed record UseFacts(uint Local, List<(uint Target, (int Held, int Entry)[] Pairs)> Calls)
++    {
++        public static UseFacts Everything { get; } = new(ConsumableGprMask, new List<(uint, (int, int)[])>());
++    }
++
++    /// <summary>Runs the same forward value analysis as <see cref="Summarize"/> and records each use of an entry value.</summary>
++    private static UseFacts CollectUses(
++        IrFunction function,
++        IReadOnlyDictionary<uint, Summary> summaries,
++        GuestPreservationCallPolicy policy)
++    {
++        var blocks = function.Blocks;
++        var ordinals = new Dictionary<string, int>(blocks.Count, StringComparer.Ordinal);
++        for (var index = 0; index < blocks.Count; ++index) ordinals[blocks[index].Label] = index;
++        if (!ordinals.TryGetValue(function.EntryLabel, out var entry)) throw new Unanalyzable("entry label");
++        var successors = new int[blocks.Count][];
++        for (var index = 0; index < blocks.Count; ++index)
++            successors[index] = Successors(blocks, index, ordinals, policy);
++
++        var inStates = new State?[blocks.Count];
++        var initial = new State();
++        for (var register = 0; register < 32; ++register) initial.Gpr[register] = Value.Entry(register);
++        inStates[entry] = initial;
++        var scratch = new Effects();
++        var worklist = new Queue<int>();
++        var queued = new bool[blocks.Count];
++        worklist.Enqueue(entry);
++        queued[entry] = true;
++        var iterations = 0;
++        while (worklist.Count != 0)
++        {
++            if (++iterations > 64 * blocks.Count + 1024) throw new Unanalyzable("no fixed point");
++            var index = worklist.Dequeue();
++            queued[index] = false;
++            var state = inStates[index]!.Clone();
++            foreach (var instruction in blocks[index].Instructions) Transfer(instruction, state, scratch, summaries, policy);
++            foreach (var successor in successors[index])
++            {
++                var existing = inStates[successor];
++                if (existing is null)
++                {
++                    inStates[successor] = state.Clone();
++                }
++                else
++                {
++                    var merged = existing.Clone();
++                    merged.MeetWith(state);
++                    if (merged.SameAs(existing)) continue;
++                    inStates[successor] = merged;
++                }
++                if (!queued[successor])
++                {
++                    queued[successor] = true;
++                    worklist.Enqueue(successor);
++                }
++            }
++        }
++
++        var local = 0u;
++        var calls = new List<(uint, (int, int)[])>();
++        void Use(Value value)
++        {
++            if (value.Kind == 1 && value.Delta == 0 && value.Register >= 14) local |= 1u << value.Register;
++        }
++        void UseValue(State state, IrValue value) => Use(Evaluate(state, value));
++        void UseRegister(State state, string? name)
++        {
++            if (!string.IsNullOrEmpty(name)) Use(Evaluate(state, IrValue.Register(name)));
++        }
++        void UseHeld(State state, uint mask)
++        {
++            for (var register = 0; register < 32; ++register)
++                if ((mask & (1u << register)) != 0) Use(state.Gpr[register]);
++        }
++        void UseStore(State state, IrAddress address, IrValue source)
++        {
++            UseRegister(state, address.Base);
++            // A store into this body's own frame or its caller's linkage area is a save, not a use: a later
++            // load from that slot gives the value back to a register, where a use is seen.
++            if (!Evaluate(state, IrValue.Register(address.Base)).IsStack) UseValue(state, source);
++        }
++        (int, int)[] Held(State state)
++        {
++            var pairs = new List<(int, int)>();
++            for (var register = 0; register < 32; ++register)
++            {
++                var value = state.Gpr[register];
++                if (value.Kind == 1 && value.Delta == 0 && value.Register >= 14) pairs.Add((register, value.Register));
++            }
++            return pairs.ToArray();
++        }
++
++        const uint EabiArguments = 0x7F8u;  // r3-r10
++        for (var index = 0; index < blocks.Count; ++index)
++        {
++            if (inStates[index] is not { } start) continue;
++            var state = start.Clone();
++            foreach (var instruction in blocks[index].Instructions)
++            {
++                switch (instruction)
++                {
++                    case IrAssign assign when assign.Value.Kind != "register":
++                        break;
++                    case IrAssign:
++                        break;  // a copy: the destination now holds the same value
++                    case IrBinary binary:
++                        UseValue(state, binary.Left);
++                        UseValue(state, binary.Right);
++                        break;
++                    case IrLoad load:
++                        UseRegister(state, load.Address.Base);
++                        break;
++                    case IrStore store:
++                        UseStore(state, store.Address, store.Source);
++                        break;
++                    case IrResolveGuestMemoryRange resolve:
++                        UseValue(state, resolve.Base);
++                        break;
++                    case IrResolvedLoad load:
++                        UseRegister(state, load.OriginalAddress.Base);
++                        break;
++                    case IrResolvedStore store:
++                        UseStore(state, store.OriginalAddress, store.Source);
++                        break;
++                    case IrResolvedLoadPair pair:
++                        UseRegister(state, pair.FirstOriginalAddress.Base);
++                        UseRegister(state, pair.SecondOriginalAddress.Base);
++                        break;
++                    case IrResolvedStorePair pair:
++                        UseStore(state, pair.FirstOriginalAddress, pair.FirstSource);
++                        UseStore(state, pair.SecondOriginalAddress, pair.SecondSource);
++                        break;
++                    case IrResolvedPsqLoad load:
++                        UseValue(state, load.OriginalAddress);
++                        break;
++                    case IrResolvedPsqStore store:
++                        UseValue(state, store.OriginalAddress);
++                        break;
++                    case IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target):
++                        if (!TryThunk(target, out _, out _))
++                        {
++                            foreach (var argument in call.Arguments)
++                                if (argument.Kind == "register" && GprIndex(argument.RegisterName!) < 0) UseValue(state, argument);
++                            calls.Add((target, Held(state)));
++                        }
++                        break;
++                    case IrCall helper:
++                        {
++                            foreach (var argument in helper.Arguments) UseValue(state, argument);
++                            var effect = GuestHelperEffectCatalog.Analyze(helper);
++                            UseHeld(state, (effect.BoundaryFlags & OpaqueHelperFlags) != 0 ? uint.MaxValue : effect.GprReadMask);
++                        }
++                        break;
++                    case IrIndirectCall indirect:
++                        UseValue(state, indirect.Target);
++                        foreach (var argument in indirect.Arguments) UseValue(state, argument);
++                        UseHeld(state, EabiArguments);
++                        break;
++                    case IrIndirectJump jump:
++                        UseValue(state, jump.Target);
++                        UseHeld(state, EabiArguments);
++                        break;
++                    case IrSetCrField compare:
++                        UseValue(state, compare.Left);
++                        UseValue(state, compare.Right);
++                        break;
++                    case IrJumpTable table:
++                        UseRegister(state, table.Selector);
++                        break;
++                    case IrReturn ret:
++                        if (ret.Value is { } returned) UseValue(state, returned);
++                        UseHeld(state, (1u << 3) | (1u << 4));
++                        break;
++                }
++                Transfer(instruction, state, scratch, summaries, policy);
++            }
++        }
++        return new UseFacts(local, calls);
++    }
++
+     /// <summary>
+     /// Optimistic iteration: every summary starts at <see cref="Summary.Top"/> (everything preserved) and
+     /// each round recomputes every body under the previous round's summaries until nothing changes. Any
+@@ -1051,3 +1337,28 @@ public static class GuestNonvolatilePreservation
+     public static uint IndirectCallExemption =>
+         Enabled ? GuestNonvolatilePreservationAnalyzer.EabiPreservedGprMask : 0;
+ }
++
++/// <summary>
++/// KartPad: per direct-call target, the r14-r31 whose entry value the callee may use
++/// (<see cref="GuestNonvolatilePreservationAnalyzer.AnalyzeWithConsumption"/>). Installed by translate-recursive only, so
++/// Retro Rewind code keeps its full boundaries. A target with no entry uses all of them.
++/// Environment variable <c>KARTPAD_NV_FLUSH_ELISION=0</c> turns the elision off.
++/// </summary>
++public static class GuestNonvolatileConsumption
++{
++    private static IReadOnlyDictionary<uint, uint>? _consumes;
++
++    public static bool Enabled { get; } = Environment.GetEnvironmentVariable("KARTPAD_NV_FLUSH_ELISION") != "0";
++
++    public static void Install(IReadOnlyDictionary<uint, uint> consumes) => _consumes = consumes;
++
++    /// <summary>r14-r31 a caller need not publish before calling <paramref name="target"/>.</summary>
++    public static uint UnpublishedAcrossCall(uint target)
++    {
++        if (!Enabled || _consumes is null || !_consumes.TryGetValue(target, out var used)) return 0;
++        return GuestNonvolatilePreservation.DirectCallExemption(target) & ~used &
++               GuestNonvolatilePreservationAnalyzer.ConsumableGprMask;
++    }
++
++    public static bool Installed => Enabled && _consumes is not null;
++}
+\ No newline at end of file
+diff --git a/translator/src/Translator.Core/Analysis/GuestReturnWriteBackAnalyzer.cs b/translator/src/Translator.Core/Analysis/GuestReturnWriteBackAnalyzer.cs
+new file mode 100644
+index 0000000..c19207d
+--- /dev/null
++++ b/translator/src/Translator.Core/Analysis/GuestReturnWriteBackAnalyzer.cs
+@@ -0,0 +1,624 @@
++using System;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.Linq;
++using System.Threading.Tasks;
++using Translator.Core.Ir;
++
++namespace Translator.Core.Analysis;
++
++/// <summary>
++/// KartPad: finds, per translated function, the EABI-volatile registers that no caller reads after the
++/// call (r0, r5-r12, f0, f2-f13, CTR, CR fields 0, 1, 5, 6, 7), so the function's return need not write them
++/// back to CpuContext.
++///
++/// A register is demanded from a callee when some path from one of its call sites reaches an instruction
++/// that reads it, with no write in between (instruction writes, and a later callee's definite writes), or
++/// reaches the caller's return while the caller's own callers demand it (a tail call, or a value the caller
++/// hands back unchanged). Compiler-generated code never produces a demand, since a call clobbers these
++/// registers; hand-written assembly with a private convention does, and its callees keep the full write-back.
++/// A demand after an indirect call site applies to every function.
++/// Not seen: a register handed on unchanged as an argument of a later call. A callee's own entry reads are
++/// deliberately not followed: varargs prologues and context saves read every argument register without
++/// caring about the value, which would mark nearly every call site.
++/// XER is not a candidate: every compare copies XER[SO] into its CR field.
++/// </summary>
++public static class GuestReturnWriteBackAnalyzer
++{
++    /// <summary>r0, r5-r12, f0, f2-f13, CTR and CR fields 0, 1, 5, 6, 7: volatile and never a return value.</summary>
++    public static readonly GuestStateMask Candidates =
++        new(0x00001FE1u, 0x00003FFDu, 0xE3, false, true, false, false, 0, 0);
++
++    public sealed record Result(
++        IReadOnlyDictionary<uint, GuestStateMask> Demanded,
++        GuestStateMask IndirectDemand,
++        IReadOnlyList<string> Evidence)
++    {
++        /// <summary>Per function, its call sites (null target: indirect) and what reaches its return from each unchanged.</summary>
++        public IReadOnlyDictionary<uint, IReadOnlyList<(uint? Target, GuestStateMask Through)>> Chains { get; init; } =
++            new Dictionary<uint, IReadOnlyList<(uint?, GuestStateMask)>>();
++
++        /// <summary>Indirect call sites whose callee's value reaches a demanded return, and what of it.</summary>
++        public IReadOnlyList<string> IndirectTrace { get; init; } = Array.Empty<string>();
++    }
++
++    private readonly record struct Site(uint? Target, GuestStateMask LiveAfter, string Block, int Index)
++    {
++        public GuestStateMask Through { get; init; }
++    }
++
++    public static Result Analyze(
++        IReadOnlyDictionary<uint, IrFunction> functions,
++        IReadOnlyDictionary<uint, GuestAbiContract> contracts,
++        Func<uint, bool>? publishesEverything = null,
++        Func<uint, GuestStateMask>? exitDemand = null,
++        Func<uint, bool>? addressTaken = null)
++    {
++        // The demand after an indirect call reaches only functions an indirect call can reach (GuestAddressTaken).
++        bool Indirectly(uint function) => addressTaken?.Invoke(function) ?? true;
++        var addresses = functions.Keys.OrderBy(static address => address).ToArray();
++        var sitesByFunction = new List<Site>[addresses.Length];
++        Parallel.For(0, addresses.Length, index =>
++        {
++            var function = functions[addresses[index]];
++            var sites = Solve(function, contracts, publishesEverything, GuestStateMask.Empty);
++            var through = Solve(function, contracts, publishesEverything, Candidates);
++            for (var site = 0; site < sites.Count; ++site) sites[site] = sites[site] with { Through = through[site].LiveAfter };
++            sitesByFunction[index] = sites;
++        });
++
++        var demanded = new Dictionary<uint, GuestStateMask>();
++        var indirect = GuestStateMask.Empty;
++        var evidence = new List<string>();
++        for (var index = 0; index < addresses.Length; ++index)
++        {
++            foreach (var site in sitesByFunction[index])
++            {
++                if (site.LiveAfter.IsEmpty) continue;
++                if (site.Target is { } target)
++                    demanded[target] = demanded.GetValueOrDefault(target).Union(site.LiveAfter);
++                else
++                    indirect = indirect.Union(site.LiveAfter);
++                evidence.Add(
++                    $"0x{addresses[index]:X8} {site.Block}[{site.Index}] -> " +
++                    (site.Target is { } named ? $"0x{named:X8}" : "indirect") + $": {Describe(site.LiveAfter)}");
++            }
++        }
++
++        // What a caller's callers demand reaches the callees whose values flow to its return unchanged.
++        var indirectTrace = new List<string>();
++        bool changed;
++        do
++        {
++            changed = false;
++            for (var index = 0; index < addresses.Length; ++index)
++            {
++                var demand = demanded.GetValueOrDefault(addresses[index]);
++                if (Indirectly(addresses[index])) demand = demand.Union(indirect);
++                if (exitDemand is not null) demand = demand.Union(exitDemand(addresses[index]));
++                demand = demand.Intersect(Candidates);
++                if (demand.IsEmpty) continue;
++                foreach (var site in sitesByFunction[index])
++                {
++                    var reached = site.Through.Intersect(demand);
++                    if (reached.IsEmpty) continue;
++                    if (site.Target is { } target)
++                    {
++                        var before = demanded.GetValueOrDefault(target);
++                        var after = before.Union(reached);
++                        if (after == before) continue;
++                        demanded[target] = after;
++                    }
++                    else
++                    {
++                        var after = indirect.Union(reached);
++                        if (after == indirect) continue;
++                        indirect = after;
++                        indirectTrace.Add($"0x{addresses[index]:X8} {site.Block}[{site.Index}] -> indirect, returned on: {Describe(reached)}");
++                    }
++                    changed = true;
++                }
++            }
++        } while (changed);
++
++        var chains = new Dictionary<uint, IReadOnlyList<(uint?, GuestStateMask)>>();
++        for (var index = 0; index < addresses.Length; ++index)
++        {
++            var list = sitesByFunction[index].Where(static site => !site.Through.IsEmpty)
++                .Select(static site => (site.Target, site.Through)).Distinct().ToList();
++            if (list.Count != 0) chains[addresses[index]] = list;
++        }
++        return new Result(demanded, indirect, evidence) { Chains = chains, IndirectTrace = indirectTrace };
++    }
++
++    /// <summary>
++    /// Candidates no caller of <paramref name="function"/> reads after the call. The demand after indirect calls
++    /// counts only for a function an indirect call can reach (all of them without <paramref name="addressTaken"/>).
++    /// </summary>
++    public static GuestStateMask DeadAtReturn(Result result, uint function, Func<uint, bool>? addressTaken = null) =>
++        addressTaken is null || addressTaken(function)
++            ? Candidates.Except(result.Demanded.GetValueOrDefault(function)).Except(result.IndirectDemand)
++            : Candidates.Except(result.Demanded.GetValueOrDefault(function));
++
++    public static string Describe(GuestStateMask mask)
++    {
++        var names = new List<string>();
++        for (var gpr = 0; gpr < 32; ++gpr) if ((mask.Gpr & (1u << gpr)) != 0) names.Add($"r{gpr}");
++        for (var fpr = 0; fpr < 32; ++fpr) if ((mask.Fpr & (1u << fpr)) != 0) names.Add($"f{fpr}");
++        for (var field = 0; field < 8; ++field) if ((mask.Cr & (1 << field)) != 0) names.Add($"cr{field}");
++        if (mask.Ctr) names.Add("ctr");
++        return string.Join(",", names);
++    }
++
++    /// <summary>Backward liveness of the candidates over one body: what is live after each call site.</summary>
++    private static List<Site> Solve(
++        IrFunction function,
++        IReadOnlyDictionary<uint, GuestAbiContract> contracts,
++        Func<uint, bool>? publishesEverything,
++        GuestStateMask exitLive)
++    {
++        GuestVolatileUseAnalyzer.PrepareCrCopies(function);
++        var blocks = function.Blocks;
++        var labels = new Dictionary<string, int>(blocks.Count, StringComparer.Ordinal);
++        for (var index = 0; index < blocks.Count; ++index) labels[blocks[index].Label] = index;
++
++        var successors = new int[blocks.Count][];
++        var returns = new bool[blocks.Count];
++        for (var index = 0; index < blocks.Count; ++index)
++        {
++            var list = new List<int>(2);
++            void Add(string label)
++            {
++                if (labels.TryGetValue(label, out var ordinal)) list.Add(ordinal);
++            }
++            var instructions = blocks[index].Instructions;
++            switch (instructions.Count == 0 ? null : instructions[^1])
++            {
++                case IrBranch branch: Add(branch.TrueLabel); Add(branch.FalseLabel); break;
++                case IrJump jump: Add(jump.TargetLabel); break;
++                case IrJumpTable table: foreach (var tableCase in table.Cases) Add(tableCase.TargetLabel); break;
++                case IrReturn: returns[index] = true; break;
++                case IrUndefined or IrIndirectJump: break;
++                default: if (index + 1 < blocks.Count) list.Add(index + 1); break;
++            }
++            successors[index] = list.ToArray();
++        }
++
++        GuestStateMask LiveOut(GuestStateMask[] liveIn, int index)
++        {
++            if (returns[index]) return exitLive;
++            var live = GuestStateMask.Empty;
++            foreach (var successor in successors[index]) live = live.Union(liveIn[successor]);
++            return live;
++        }
++
++        var blockLiveIn = new GuestStateMask[blocks.Count];
++        bool changed;
++        do
++        {
++            changed = false;
++            for (var index = blocks.Count - 1; index >= 0; --index)
++            {
++                var live = Transfer(blocks[index], LiveOut(blockLiveIn, index), contracts, publishesEverything, sites: null);
++                if (live == blockLiveIn[index]) continue;
++                blockLiveIn[index] = live;
++                changed = true;
++            }
++        } while (changed);
++
++        var sites = new List<Site>();
++        for (var index = 0; index < blocks.Count; ++index)
++            Transfer(blocks[index], LiveOut(blockLiveIn, index), contracts, publishesEverything, sites);
++        return sites;
++    }
++
++    private static GuestStateMask Transfer(
++        IrBasicBlock block,
++        GuestStateMask live,
++        IReadOnlyDictionary<uint, GuestAbiContract> contracts,
++        Func<uint, bool>? publishesEverything,
++        List<Site>? sites)
++    {
++        var first = sites?.Count ?? 0;
++        for (var index = block.Instructions.Count - 1; index >= 0; --index)
++        {
++            switch (block.Instructions[index])
++            {
++                case IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target):
++                    sites?.Insert(first, new Site(target, live, block.Label, index));
++                    if (publishesEverything?.Invoke(target) == true)
++                        live = GuestStateMask.Empty;
++                    // A fenced contract counts an indirect call as writing everything: no definite write.
++                    else if (contracts.TryGetValue(target, out var contract) && !contract.HasFullSynchronizationFence)
++                        live = live.Except(GuestStateMask.FromContractDefiniteWrites(contract));
++                    live = live.Except(GuestStateLivenessAnalyzer.Register(call.Destination));
++                    break;
++                case IrIndirectCall call:
++                    sites?.Insert(first, new Site(null, live, block.Label, index));
++                    // The callee is unknown: nothing is taken as written, and only the target value as read.
++                    if (call.Target.Kind == "register")
++                        live = live.Union(GuestStateLivenessAnalyzer.Register(call.Target.RegisterName));
++                    live = live.Except(GuestStateLivenessAnalyzer.Register(call.Destination));
++                    break;
++                case IrIndirectJump jump:
++                    live = jump.Target.Kind == "register"
++                        ? GuestStateLivenessAnalyzer.Register(jump.Target.RegisterName)
++                        : GuestStateMask.Empty;
++                    break;
++                case var instruction:
++                    live = GuestVolatileUseAnalyzer.TransferLocal(instruction, live);
++                    break;
++            }
++            live = live.Intersect(Candidates);
++        }
++        return live;
++    }
++}
++
++/// <summary>
++/// Process-wide table for code generation, installed by translate-recursive before emission (same pattern
++/// as <see cref="GuestNonvolatilePreservation"/>) and written next to its output metadata
++/// (<see cref="FileName"/>). translate-mod reads it only to check the mod's own code: Retro Rewind bodies
++/// (hooks and overlays, whose callers resume with every register live) always keep the full write-back.
++/// Environment variable <c>KARTPAD_RETURN_TRIM=0</c> turns it off.
++/// </summary>
++public static class GuestReturnWriteBack
++{
++    public const string FileName = "return_write_back.json";
++
++    private static IReadOnlyDictionary<uint, GuestStateMask> _dead = new Dictionary<uint, GuestStateMask>();
++    private static IReadOnlyDictionary<uint, GuestStateMask> _demand = new Dictionary<uint, GuestStateMask>();
++    private static GuestStateMask _indirectDemand;
++    private static IReadOnlyDictionary<uint, IReadOnlyList<(uint? Target, GuestStateMask Through)>> _chains =
++        new Dictionary<uint, IReadOnlyList<(uint?, GuestStateMask)>>();
++
++    public static bool Enabled { get; } = Environment.GetEnvironmentVariable("KARTPAD_RETURN_TRIM") != "0";
++
++    public static void Install(IReadOnlyDictionary<uint, GuestStateMask> dead) => _dead = dead;
++
++    public static GuestStateMask DeadAtReturn(uint function) =>
++        Enabled ? _dead.GetValueOrDefault(function) : GuestStateMask.Empty;
++
++    private static void AppendMask(System.Text.StringBuilder builder, GuestStateMask mask) =>
++        builder.Append('[').Append(mask.Gpr).Append(',').Append(mask.Fpr).Append(',').Append(mask.Ctr ? 1 : 0)
++            .Append(',').Append(mask.Cr).Append(']');
++
++    private static GuestStateMask ReadMask(System.Text.Json.JsonElement value, int start = 0) => GuestStateMask.Empty with
++    {
++        Gpr = value[start].GetUInt32(), Fpr = value[start + 1].GetUInt32(), Ctr = value[start + 2].GetInt32() != 0,
++        Cr = value.GetArrayLength() > start + 3 ? (byte)value[start + 3].GetInt32() : (byte)0
++    };
++
++    /// <summary>
++    /// Writes the dead table, plus what translate-mod needs to check mod code against it: each function's demand
++    /// (and the indirect one) and the chains a value travels to a return along unchanged.
++    /// </summary>
++    public static void Write(string path, IReadOnlyDictionary<uint, GuestStateMask> dead, GuestReturnWriteBackAnalyzer.Result? analysis = null,
++        IReadOnlySet<uint>? addressTaken = null)
++    {
++        var builder = new System.Text.StringBuilder();
++        builder.Append("{\"format\":\"kartpad-return-write-back\",\"formatVersion\":2,\"entries\":{");
++        var first = true;
++        foreach (var (address, mask) in dead.OrderBy(static pair => pair.Key))
++        {
++            if (!first) builder.Append(',');
++            first = false;
++            builder.Append("\"0x").Append(address.ToString("X8")).Append("\":");
++            AppendMask(builder, mask);
++        }
++        builder.Append('}');
++        if (analysis is not null)
++        {
++            builder.Append(",\"indirect\":");
++            AppendMask(builder, analysis.IndirectDemand);
++            builder.Append(",\"demand\":{");
++            first = true;
++            foreach (var (address, mask) in analysis.Demanded.Where(static pair => !pair.Value.IsEmpty).OrderBy(static pair => pair.Key))
++            {
++                if (!first) builder.Append(',');
++                first = false;
++                builder.Append("\"0x").Append(address.ToString("X8")).Append("\":");
++                AppendMask(builder, mask);
++            }
++            builder.Append("},\"chains\":{");
++            first = true;
++            foreach (var (address, sites) in analysis.Chains.OrderBy(static pair => pair.Key))
++            {
++                var kept = sites.Where(site => site.Target is null || dead.ContainsKey(site.Target.Value) || analysis.Chains.ContainsKey(site.Target.Value)).ToList();
++                if (kept.Count == 0) continue;
++                if (!first) builder.Append(',');
++                first = false;
++                builder.Append("\"0x").Append(address.ToString("X8")).Append("\":[");
++                for (var index = 0; index < kept.Count; ++index)
++                {
++                    if (index != 0) builder.Append(',');
++                    builder.Append('[').Append(kept[index].Target ?? 0u).Append(',');
++                    var mask = kept[index].Through;
++                    builder.Append(mask.Gpr).Append(',').Append(mask.Fpr).Append(',').Append(mask.Ctr ? 1 : 0)
++                        .Append(',').Append(mask.Cr).Append(']');
++                }
++                builder.Append(']');
++            }
++            builder.Append('}');
++        }
++        if (addressTaken is not null)
++            builder.Append(",\"addressTaken\":[").Append(string.Join(",", addressTaken.OrderBy(static a => a))).Append(']');
++        builder.Append("}\n");
++        System.IO.File.WriteAllText(path, builder.ToString());
++    }
++
++    /// <summary>Reads a table written by <see cref="Write"/> and installs the parts translate-mod checks with.</summary>
++    public static IReadOnlyDictionary<uint, GuestStateMask>? TryRead(string path)
++    {
++        if (!System.IO.File.Exists(path)) return null;
++        using var document = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText(path));
++        var root = document.RootElement;
++        var table = new Dictionary<uint, GuestStateMask>();
++        foreach (var entry in root.GetProperty("entries").EnumerateObject())
++            table[Convert.ToUInt32(entry.Name[2..], 16)] = ReadMask(entry.Value);
++        var demand = new Dictionary<uint, GuestStateMask>();
++        if (root.TryGetProperty("demand", out var demandElement))
++            foreach (var entry in demandElement.EnumerateObject())
++                demand[Convert.ToUInt32(entry.Name[2..], 16)] = ReadMask(entry.Value);
++        _demand = demand;
++        // An older table carries no demand, so mod overlays count as demanding everything.
++        _indirectDemand = root.TryGetProperty("indirect", out var indirectElement)
++            ? ReadMask(indirectElement) : GuestReturnWriteBackAnalyzer.Candidates;
++        var chains = new Dictionary<uint, IReadOnlyList<(uint?, GuestStateMask)>>();
++        _chainsKnown = root.TryGetProperty("chains", out var chainsElement);
++        if (_chainsKnown)
++            foreach (var entry in chainsElement.EnumerateObject())
++                chains[Convert.ToUInt32(entry.Name[2..], 16)] = entry.Value.EnumerateArray()
++                    .Select(site => (site[0].GetUInt32() is var target && target != 0 ? (uint?)target : null, ReadMask(site, 1)))
++                    .ToList();
++        _chains = chains;
++        // An older table has no address-taken set: every base function counts as reachable indirectly.
++        _addressTaken = root.TryGetProperty("addressTaken", out var takenElement)
++            ? takenElement.EnumerateArray().Select(static value => value.GetUInt32()).ToHashSet()
++            : null;
++        return table;
++    }
++
++    private static bool _chainsKnown;
++    private static HashSet<uint>? _addressTaken;
++    private static readonly HashSet<uint> ModAddressTaken = new();
++
++    /// <summary>Whether an indirect call can reach base function <paramref name="function"/> (GuestAddressTaken).</summary>
++    private static bool ReachableIndirectly(uint function) =>
++        _addressTaken is null || _addressTaken.Contains(function) || ModAddressTaken.Contains(function);
++
++    /// <summary>
++    /// translate-mod, before <see cref="CheckModCode"/>: adds the base functions whose address the mod's image
++    /// (Retro Rewind's vtables and tables, with the base image around them) or its bodies' constants hold.
++    /// </summary>
++    public static void AddModAddressTaken(byte[] memory, uint memoryBase, IReadOnlySet<uint> baseStarts,
++        IEnumerable<(uint Start, uint End)> baseCode)
++    {
++        if (_addressTaken is null) return;
++        ModAddressTaken.UnionWith(GuestAddressTaken.Find(memory, memoryBase, baseStarts,
++            ModBodies.Values.Select(static entry => entry.Body), baseCode));
++        Console.WriteLine($"[translator] Address-taken base functions: {_addressTaken.Count:N0} from the base, " +
++                          $"{ModAddressTaken.Count(function => !_addressTaken.Contains(function)):N0} more from the mod.");
++    }
++
++    /// <summary>Prefix of a return write-back left out as dead; the rest of the line is the store.</summary>
++    public const string DeadMarker = "// kp-dead: ";
++
++    /// <summary>translate-mod: the base translation's function files, where a dead store can be put back.</summary>
++    public static string? BaseFunctionsDirectory { get; set; }
++
++    public sealed record Leftover(uint? Target, GuestStateMask Registers, string Text);
++
++    public enum ModBodyKind { Overlay, Continuation, Module }
++
++    private static readonly ConcurrentDictionary<uint, (IrFunction Body, ModBodyKind Kind)> ModBodies = new();
++    private static IReadOnlyDictionary<uint, GuestAbiContract>? _modContracts;
++
++    /// <summary>translate-mod: a mod body to check once all of them are known (<see cref="CheckModCode"/>).</summary>
++    public static void CollectModBody(uint entryPoint, IrFunction body, ModBodyKind kind, IReadOnlyDictionary<uint, GuestAbiContract> contracts)
++    {
++        if (!Enabled || _dead.Count == 0) return;
++        ModBodies[entryPoint] = (body, kind);
++        _modContracts ??= contracts;
++    }
++
++    /// <summary>translate-mod: the base function holding an address (a continuation's own function), or null.</summary>
++    public static Func<uint, uint?>? ContainingBaseFunction { get; set; }
++
++    /// <summary>
++    /// Mod code that reads a register after calling a base function whose return no longer publishes it would see
++    /// a stale value: a patch that removes the instruction defining a register, or a hand-written hook. Demand is
++    /// followed through the mod code as through base code; an overlay's return carries the demand of the base
++    /// function it replaces, a continuation's (base code resumed after a hook) the demand of the base function it
++    /// resumes, whose return it is: its base callers', its mod callers' and the indirect one. A continuation outside
++    /// every base function demands everything.
++    /// </summary>
++    public static IReadOnlyList<Leftover> LeftoverReads()
++    {
++        var found = new List<Leftover>();
++        if (!Enabled || _dead.Count == 0 || ModBodies.IsEmpty) return found;
++        var bodies = ModBodies.ToDictionary(static pair => pair.Key, static pair => pair.Value.Body);
++        var owners = new Dictionary<uint, uint?>();
++        foreach (var (address, entry) in ModBodies)
++            if (entry.Kind == ModBodyKind.Continuation) owners[address] = ContainingBaseFunction?.Invoke(address);
++        // What mod code reads after calling each owner, found by the analysis itself: iterate until it holds.
++        var modDemand = new Dictionary<uint, GuestStateMask>();
++        GuestStateMask ExitDemand(uint address)
++        {
++            if (!ModBodies.TryGetValue(address, out var entry)) return GuestStateMask.Empty;
++            return entry.Kind switch
++            {
++                ModBodyKind.Overlay => _demand.GetValueOrDefault(address)
++                    .Union(ReachableIndirectly(address) ? _indirectDemand : GuestStateMask.Empty),
++                ModBodyKind.Continuation => owners[address] is { } owner
++                    ? _demand.GetValueOrDefault(owner)
++                        .Union(ReachableIndirectly(owner) ? _indirectDemand : GuestStateMask.Empty)
++                        .Union(modDemand.GetValueOrDefault(owner))
++                    : GuestReturnWriteBackAnalyzer.Candidates,
++                _ => _indirectDemand
++            };
++        }
++        GuestReturnWriteBackAnalyzer.Result result;
++        while (true)
++        {
++            result = GuestReturnWriteBackAnalyzer.Analyze(bodies, _modContracts!, exitDemand: ExitDemand);
++            var grew = false;
++            foreach (var owner in owners.Values)
++            {
++                if (owner is not { } function) continue;
++                var before = modDemand.GetValueOrDefault(function);
++                var after = before.Union(result.Demanded.GetValueOrDefault(function));
++                if (after == before) continue;
++                modDemand[function] = after;
++                grew = true;
++            }
++            if (!grew) break;
++        }
++        if (Environment.GetEnvironmentVariable("KARTPAD_MOD_TRIM_REPORT") is { Length: > 0 } reportPath)
++        {
++            System.IO.File.WriteAllLines(reportPath, result.Evidence
++                .Concat(result.IndirectTrace)
++                .Concat(owners.Select(pair => $"continuation 0x{pair.Key:X8} owner " +
++                                              (pair.Value is { } owner ? $"0x{owner:X8} exit {GuestReturnWriteBackAnalyzer.Describe(ExitDemand(pair.Key))}" : "unknown"))));
++        }
++        foreach (var (target, demanded) in result.Demanded.OrderBy(static pair => pair.Key))
++        {
++            if (bodies.ContainsKey(target)) continue;
++            var lost = demanded.Intersect(_dead.GetValueOrDefault(target));
++            if (!lost.IsEmpty)
++                found.Add(new Leftover(target, lost,
++                    $"mod code reads {GuestReturnWriteBackAnalyzer.Describe(lost)} after calling 0x{target:X8}"));
++        }
++        // An indirect call can reach any address-taken base function.
++        var lostIndirect = result.IndirectDemand.Intersect(GuestReturnWriteBackAnalyzer.Candidates);
++        if (!lostIndirect.IsEmpty)
++            found.Add(new Leftover(null, lostIndirect,
++                $"mod code reads {GuestReturnWriteBackAnalyzer.Describe(lostIndirect)} after an indirect call"));
++        return found;
++    }
++
++    /// <summary>translate-mod, after every mod body is emitted: puts back what <see cref="LeftoverReads"/> finds.</summary>
++    public static void CheckModCode()
++    {
++        _pendingEverywhere = GuestStateMask.Empty;
++        try
++        {
++            foreach (var leftover in LeftoverReads())
++            {
++                if (Restore(leftover.Target, leftover.Registers))
++                    Console.WriteLine($"[translator] Return write-back restored: {leftover.Text}.");
++                else
++                    Console.Error.WriteLine($"[translator] WARNING: return write-back: {leftover.Text}; that value is no longer published.");
++            }
++            var everywhere = _pendingEverywhere ?? GuestStateMask.Empty;
++            if (BaseFunctionsDirectory is { } directory && _addressTaken is null && !everywhere.IsEmpty)
++            {
++                RestoreIn(directory, null, everywhere);
++                Console.WriteLine($"[translator] Return write-back restored in every base function: {GuestReturnWriteBackAnalyzer.Describe(everywhere)}.");
++            }
++            else if (BaseFunctionsDirectory is not null && _addressTaken is not null)
++            {
++                // Only what an indirect call can reach, and along the chains from there (whose own indirect sites
++                // add nothing: they reach the same set with a subset of these registers). A base function only the
++                // mod points at was translated as unreachable, so it also gets the base's own indirect demand.
++                if (!everywhere.IsEmpty)
++                    foreach (var function in _addressTaken) Restore(function, everywhere, quiet: true);
++                var modOnly = ModAddressTaken.Where(function => !_addressTaken.Contains(function)).ToList();
++                foreach (var function in modOnly) Restore(function, everywhere.Union(_indirectDemand), quiet: true);
++                Console.WriteLine($"[translator] Return write-back restored in the {_addressTaken.Count + modOnly.Count:N0} " +
++                                  $"address-taken base function(s) and their chains: {GuestReturnWriteBackAnalyzer.Describe(everywhere)}" +
++                                  $" ({modOnly.Count:N0} reachable only through the mod also: {GuestReturnWriteBackAnalyzer.Describe(_indirectDemand)}).");
++            }
++        }
++        finally
++        {
++            _pendingEverywhere = null;
++        }
++        ModBodies.Clear();
++    }
++
++    // During CheckModCode: the registers to put back in every base function, in one pass over the files at the end.
++    private static GuestStateMask? _pendingEverywhere;
++
++    private static readonly object RestoreLock = new();
++
++    /// <summary>
++    /// Puts the write-back of <paramref name="registers"/> back into the emitted base function
++    /// <paramref name="target"/> (every base function when null), and into each function whose value reaches its
++    /// return unchanged, by removing the markers (<see cref="DeadMarker"/>, and
++    /// <see cref="GuestVolatileUse.ExitDependentMarker"/> before calls) from those lines. The shards are composed
++    /// from these files after translate-mod. False when the files are not there.
++    /// </summary>
++    public static bool Restore(uint? target, GuestStateMask registers, bool quiet = false)
++    {
++        if (BaseFunctionsDirectory is not { } directory || !System.IO.Directory.Exists(directory)) return false;
++        if (target is null && _pendingEverywhere is { } pending)
++        {
++            _pendingEverywhere = pending.Union(registers);
++            return true;
++        }
++        if (target is null || !_chainsKnown) return RestoreIn(directory, target, registers);
++        var restored = new Dictionary<uint, GuestStateMask>();
++        var global = GuestStateMask.Empty;
++        var work = new Stack<(uint, GuestStateMask)>();
++        work.Push((target.Value, registers));
++        while (work.Count != 0)
++        {
++            var (function, mask) = work.Pop();
++            var before = restored.GetValueOrDefault(function);
++            var added = mask.Except(before);
++            if (added.IsEmpty) continue;
++            restored[function] = before.Union(added);
++            foreach (var (callee, through) in _chains.GetValueOrDefault(function) ?? Array.Empty<(uint?, GuestStateMask)>())
++            {
++                var reached = added.Intersect(through);
++                if (reached.IsEmpty) continue;
++                if (callee is { } next) work.Push((next, reached));
++                else global = global.Union(reached);
++            }
++        }
++        var ok = true;
++        foreach (var (function, mask) in restored)
++            if (System.IO.File.Exists(System.IO.Path.Combine(directory, $"func_{function:X8}.cpp")))
++                RestoreIn(directory, function, mask);
++            else if (function == target) ok = false;
++        if (!global.IsEmpty)
++        {
++            if (_pendingEverywhere is { } deferred) _pendingEverywhere = deferred.Union(global);
++            else RestoreIn(directory, null, global);
++        }
++        if (restored.Count > 1 && !quiet)
++            Console.WriteLine($"[translator] Return write-back restored along {restored.Count - 1:N0} chained function(s) of 0x{target:X8}.");
++        return ok;
++    }
++
++    private static bool RestoreIn(string directory, uint? target, GuestStateMask registers)
++    {
++        var names = new List<string>();
++        for (var gpr = 0; gpr < 32; ++gpr) if ((registers.Gpr & (1u << gpr)) != 0) names.Add($@"gpr\[{gpr}\]");
++        for (var fpr = 0; fpr < 32; ++fpr) if ((registers.Fpr & (1u << fpr)) != 0) names.Add($@"fpr\[{fpr}\]");
++        if (registers.Ctr) names.Add("ctr");
++        // The CR local is the packed register: any field puts the whole store back.
++        if (registers.Cr != 0) names.Add("cr");
++        if (names.Count == 0) return true;
++        var marker = new System.Text.RegularExpressions.Regex(
++            $@"^([ \t]*)(?:{System.Text.RegularExpressions.Regex.Escape(DeadMarker)}|" +
++            $@"{System.Text.RegularExpressions.Regex.Escape(GuestVolatileUse.ExitDependentMarker)})" +
++            $@"(ctx->(?:{string.Join("|", names)}) = )",
++            System.Text.RegularExpressions.RegexOptions.Multiline);
++        lock (RestoreLock)
++        {
++            var files = target is { } address
++                ? new[] { System.IO.Path.Combine(directory, $"func_{address:X8}.cpp") }
++                : System.IO.Directory.GetFiles(directory, "func_*.cpp");
++            if (target is not null && !System.IO.File.Exists(files[0])) return false;
++            foreach (var file in files)
++            {
++                var text = System.IO.File.ReadAllText(file);
++                var restored = marker.Replace(text, "$1$2");
++                if (restored != text) System.IO.File.WriteAllText(file, restored);
++            }
++        }
++        return true;
++    }
++}
+diff --git a/translator/src/Translator.Core/Analysis/GuestStateLivenessAnalyzer.cs b/translator/src/Translator.Core/Analysis/GuestStateLivenessAnalyzer.cs
+index d984dbf..9067479 100644
+--- a/translator/src/Translator.Core/Analysis/GuestStateLivenessAnalyzer.cs
++++ b/translator/src/Translator.Core/Analysis/GuestStateLivenessAnalyzer.cs
+@@ -264,7 +264,7 @@ public static class GuestStateLivenessAnalyzer
+         return live;
+     }
+ 
+-    private static GuestStateMask Reads(IrInstruction instruction)
++    internal static GuestStateMask Reads(IrInstruction instruction)
+     {
+         var result = GuestStateMask.Empty;
+         switch (instruction)
+@@ -322,7 +322,7 @@ public static class GuestStateLivenessAnalyzer
+         return result;
+     }
+ 
+-    private static GuestStateMask Writes(IrInstruction instruction)
++    internal static GuestStateMask Writes(IrInstruction instruction)
+     {
+         var result = GuestStateMask.Empty;
+         switch (instruction)
+@@ -371,7 +371,7 @@ public static class GuestStateLivenessAnalyzer
+         if (index <= 7) mask = mask with { Gqr = (byte)(mask.Gqr | (1 << (int)index)) };
+     }
+ 
+-    private static GuestStateMask Register(string? name)
++    internal static GuestStateMask Register(string? name)
+     {
+         if (string.IsNullOrWhiteSpace(name)) return GuestStateMask.Empty;
+         var baseName = RegisterNameUtils.HardwareBase(name.AsSpan());
+diff --git a/translator/src/Translator.Core/Analysis/GuestVolatileUseAnalyzer.cs b/translator/src/Translator.Core/Analysis/GuestVolatileUseAnalyzer.cs
+new file mode 100644
+index 0000000..5228628
+--- /dev/null
++++ b/translator/src/Translator.Core/Analysis/GuestVolatileUseAnalyzer.cs
+@@ -0,0 +1,513 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Threading.Tasks;
++using Translator.Core.Ir;
++
++namespace Translator.Core.Analysis;
++
++/// <summary>
++/// KartPad: which EABI-volatile registers (r0, r3-r12, f0-f13, CTR) and CR fields each translated function may
++/// read before writing them, so a caller need not publish the rest to CpuContext before the call when it does not
++/// read them itself afterwards (<see cref="GuestVolatileUse"/>).
++///
++/// Reads are genuine reads: a partial write of a CR field (crclr, a cr-logical target, the fields mtcrf keeps)
++/// passes the field through, it does not read it. An indirect call, and a native that may run guest code, is
++/// assumed to follow the EABI: it reads only r3-r10, f1-f8 and cr1 (the varargs float flag), as reload elision
++/// already assumes. Mod-overridable and LR-continuation callees, unknown targets, opaque helpers, indirect jumps
++/// and undefined instructions read everything. A callee's definite writes kill only when its contract has no
++/// fence: a fenced contract counts an indirect call as writing everything.
++/// </summary>
++public static class GuestVolatileUseAnalyzer
++{
++    /// <summary>r0, r3-r12, f0-f13, CTR and all eight CR fields.</summary>
++    public static readonly GuestStateMask Tracked = new(0x00001FF9u, 0x00003FFFu, byte.MaxValue, false, true, false, false, 0, 0);
++
++    /// <summary>What an EABI callee may read on entry: r3-r10, f1-f8, cr1.</summary>
++    public static readonly GuestStateMask EabiArguments = new(0x000007F8u, 0x000001FEu, 0x02, false, false, false, false, 0, 0);
++
++    private static readonly GuestStateMask Everything =
++        new(uint.MaxValue, uint.MaxValue, byte.MaxValue, true, true, true, true, byte.MaxValue, byte.MaxValue);
++
++    /// <summary>The save/restore thunks address their slots through r11 (r0 and r12 to be safe).</summary>
++    private static readonly GuestStateMask ThunkReads = GuestStateMask.Empty with { Gpr = (1u << 0) | (1u << 11) | (1u << 12) };
++
++    public delegate (GuestStateMask Reads, GuestStateMask Kills) CallEffect(uint target);
++
++    /// <summary>Per function, the tracked registers it may read before writing (least fixed point).</summary>
++    public static IReadOnlyDictionary<uint, GuestStateMask> Analyze(
++        IReadOnlyDictionary<uint, IrFunction> functions, GuestPreservationCallPolicy policy)
++    {
++        var addresses = functions.Keys.OrderBy(static address => address).ToArray();
++        var index = new Dictionary<uint, int>(addresses.Length);
++        for (var i = 0; i < addresses.Length; ++i) index[addresses[i]] = i;
++        var callers = new List<int>[addresses.Length];
++        for (var i = 0; i < addresses.Length; ++i) callers[i] = new List<int>();
++        for (var i = 0; i < addresses.Length; ++i)
++            foreach (var call in functions[addresses[i]].Blocks.SelectMany(static block => block.Instructions).OfType<IrCall>())
++                if (GuestTargetParser.TryParseAddress(call.Target, out var target) && index.TryGetValue(target, out var callee))
++                    callers[callee].Add(i);
++
++        var uses = new Dictionary<uint, GuestStateMask>(addresses.Length);
++        foreach (var address in addresses) uses[address] = GuestStateMask.Empty;
++        var pending = Enumerable.Range(0, addresses.Length).ToArray();
++        var parallel = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
++        while (pending.Length != 0)
++        {
++            var results = new GuestStateMask[pending.Length];
++            Parallel.For(0, pending.Length, parallel, i =>
++                results[i] = Solve(functions[addresses[pending[i]]], GuestStateMask.Empty,
++                    target => Effect(target, uses, policy), liveAfterCalls: null));
++            var next = new SortedSet<int>();
++            for (var i = 0; i < pending.Length; ++i)
++            {
++                var address = addresses[pending[i]];
++                var merged = uses[address].Union(results[i]);
++                if (merged == uses[address]) continue;
++                uses[address] = merged;
++                foreach (var caller in callers[pending[i]]) next.Add(caller);
++            }
++            pending = next.ToArray();
++        }
++        return uses;
++    }
++
++    /// <summary>A direct call's reads and kills of the tracked registers (see the class summary).</summary>
++    public static (GuestStateMask Reads, GuestStateMask Kills) Effect(
++        uint target, IReadOnlyDictionary<uint, GuestStateMask> uses, GuestPreservationCallPolicy policy)
++    {
++        if (policy.ModOverridableTargets.Contains(target) || policy.LrContinuationTargets.Contains(target))
++            return (Tracked, GuestStateMask.Empty);
++        policy.Contracts.TryGetValue(target, out var contract);
++        var kills = contract is { HasFullSynchronizationFence: false }
++            ? GuestStateMask.FromContractDefiniteWrites(contract).Intersect(Tracked)
++            : GuestStateMask.Empty;
++        if (policy.NonReturningTargets.Contains(target)) kills = Tracked;
++        GuestStateMask reads;
++        if (policy.NativeTargets.Contains(target))
++        {
++            reads = contract is null || policy.NonEabiNativeTargets.Contains(target) ? Tracked
++                : contract.HasFullSynchronizationFence ? EabiArguments
++                : GuestStateMask.FromContractReads(contract).Intersect(Tracked);
++        }
++        else
++        {
++            reads = uses.TryGetValue(target, out var used) ? used : Tracked;
++        }
++        return (reads, kills);
++    }
++
++    /// <summary>
++    /// Backward liveness of the tracked registers over one body, live <paramref name="exitLive"/> at its returns.
++    /// Returns what is live on entry; fills <paramref name="liveAfterCalls"/> with what is live after each direct call.
++    /// </summary>
++    public static GuestStateMask Solve(
++        IrFunction function, GuestStateMask exitLive, CallEffect effect,
++        Dictionary<IrInstruction, GuestStateMask>? liveAfterCalls)
++    {
++        PrepareCrCopies(function);
++        var blocks = function.Blocks;
++        var labels = new Dictionary<string, int>(blocks.Count, StringComparer.Ordinal);
++        for (var i = 0; i < blocks.Count; ++i) labels[blocks[i].Label] = i;
++        var successors = new int[blocks.Count][];
++        var returns = new bool[blocks.Count];
++        for (var i = 0; i < blocks.Count; ++i)
++        {
++            var list = new List<int>(2);
++            void Add(string label)
++            {
++                if (labels.TryGetValue(label, out var ordinal)) list.Add(ordinal);
++            }
++            var instructions = blocks[i].Instructions;
++            switch (instructions.Count == 0 ? null : instructions[^1])
++            {
++                case IrBranch branch: Add(branch.TrueLabel); Add(branch.FalseLabel); break;
++                case IrJump jump: Add(jump.TargetLabel); break;
++                case IrJumpTable table: foreach (var tableCase in table.Cases) Add(tableCase.TargetLabel); break;
++                case IrReturn: returns[i] = true; break;
++                case IrUndefined or IrIndirectJump: break;
++                default: if (i + 1 < blocks.Count) list.Add(i + 1); else returns[i] = false; break;
++            }
++            successors[i] = list.ToArray();
++        }
++        exitLive = exitLive.Intersect(Tracked);
++
++        GuestStateMask LiveOut(GuestStateMask[] liveIn, int i)
++        {
++            if (returns[i]) return exitLive;
++            if (successors[i].Length == 0) return Tracked;
++            var live = GuestStateMask.Empty;
++            foreach (var successor in successors[i]) live = live.Union(liveIn[successor]);
++            return live;
++        }
++
++        var blockLiveIn = new GuestStateMask[blocks.Count];
++        bool changed;
++        do
++        {
++            changed = false;
++            for (var i = blocks.Count - 1; i >= 0; --i)
++            {
++                var live = TransferBlock(blocks[i], LiveOut(blockLiveIn, i), effect, null);
++                if (live == blockLiveIn[i]) continue;
++                blockLiveIn[i] = live;
++                changed = true;
++            }
++        } while (changed);
++
++        if (liveAfterCalls is not null)
++            for (var i = 0; i < blocks.Count; ++i)
++                TransferBlock(blocks[i], LiveOut(blockLiveIn, i), effect, liveAfterCalls);
++        return labels.TryGetValue(function.EntryLabel, out var entry) ? blockLiveIn[entry] : Tracked;
++    }
++
++    private static GuestStateMask TransferBlock(
++        IrBasicBlock block, GuestStateMask live, CallEffect effect, Dictionary<IrInstruction, GuestStateMask>? liveAfterCalls)
++    {
++        for (var i = block.Instructions.Count - 1; i >= 0; --i)
++        {
++            var instruction = block.Instructions[i];
++            switch (instruction)
++            {
++                case IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target):
++                    if (liveAfterCalls is not null) liveAfterCalls[instruction] = live;
++                    if (IsThunk(target))
++                    {
++                        live = live.Union(ThunkReads);
++                        break;
++                    }
++                    var (reads, kills) = effect(target);
++                    live = live.Except(kills).Union(reads);
++                    break;
++                case IrIndirectCall call:
++                    live = live.Except(GuestStateLivenessAnalyzer.Register(call.Destination)).Union(EabiArguments);
++                    if (call.Target.Kind == "register") live = live.Union(GuestStateLivenessAnalyzer.Register(call.Target.RegisterName));
++                    break;
++                case IrIndirectJump or IrUndefined:
++                    live = Tracked;
++                    break;
++                default:
++                    live = TransferLocal(instruction, live);
++                    break;
++            }
++            live = live.Intersect(Tracked);
++        }
++        return live;
++    }
++
++    /// <summary>
++    /// Backward transfer of an instruction that is not a guest call, an indirect call or jump, or an undefined
++    /// instruction, with genuine CR reads (see the class summary). Not intersected with any mask.
++    /// </summary>
++    internal static GuestStateMask TransferLocal(IrInstruction instruction, GuestStateMask live)
++    {
++        switch (instruction)
++        {
++            case IrPhi:
++                // Source and destination are versions of one hardware register: neither a read nor a write.
++                return live;
++            case IrBranch branch:
++            {
++                var condition = branch.ConditionRegister;
++                var reads = GuestStateLivenessAnalyzer.Register(condition);
++                if (condition.Contains("ctr", StringComparison.OrdinalIgnoreCase)) reads = reads with { Ctr = true };
++                if (reads.Cr == 0 && condition.Contains("cr", StringComparison.OrdinalIgnoreCase))
++                    reads = reads with { Cr = byte.MaxValue };
++                return live.Union(reads);
++            }
++            // mtcrf lifts to "keep = cr & ~mask; cr = keep | (rS & mask)": a partial write that passes the kept
++            // fields through, so neither half reads or kills a CR field.
++            case IrBinary { Op: "and", Left: { Kind: "register" } left, Right.Constant: not null } binary
++                when GuestStateLivenessAnalyzer.Register(left.RegisterName).Cr == byte.MaxValue:
++                return live.Except(GuestStateLivenessAnalyzer.Register(binary.Destination));
++            case IrBinary { Op: "or", Left.RegisterName: { } kept } binary
++                when kept.Contains("_mtcrf_preserve", StringComparison.Ordinal) &&
++                     GuestStateLivenessAnalyzer.Register(binary.Destination).Cr == byte.MaxValue:
++                return live.Union(GuestStateLivenessAnalyzer.Reads(binary));
++            case IrCall call:
++                return TransferHelper(call, live);
++            case IrAssign { Value: { Kind: "register" } value } copy
++                when GuestStateLivenessAnalyzer.Register(value.RegisterName).Cr == byte.MaxValue &&
++                     CrCopyFields.TryGetValue(copy, out var extracted):
++                // mfcr whose copy only feeds bit extraction (PrepareCrCopies).
++                return live.Except(GuestStateLivenessAnalyzer.Writes(copy))
++                    .Union(GuestStateMask.Empty with { Cr = extracted.Value });
++            default:
++                return live.Except(GuestStateLivenessAnalyzer.Writes(instruction))
++                    .Union(GuestStateLivenessAnalyzer.Reads(instruction));
++        }
++    }
++
++    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IrInstruction, System.Runtime.CompilerServices.StrongBox<byte>>
++        CrCopyFields = new();
++
++    /// <summary>
++    /// CodeWarrior turns a compare into a 0/1 value with "mfcr rD; rlwinm rD,rD,n,31,31", lifted to a copy of the
++    /// packed CR, a rotate and an and. Such a copy reads only the fields of the bits the and keeps; any other use
++    /// of the copy (a CR save to the stack, a copy still held at the end of its block) reads all eight.
++    /// Records the result for each mfcr of <paramref name="function"/>; <see cref="TransferLocal"/> reads it.
++    /// </summary>
++    internal static void PrepareCrCopies(IrFunction function)
++    {
++        for (var block = 0; block < function.Blocks.Count; ++block)
++        {
++            var instructions = function.Blocks[block].Instructions;
++            for (var i = 0; i < instructions.Count; ++i)
++                if (instructions[i] is IrAssign { Value: { Kind: "register" } value } copy &&
++                    GuestStateLivenessAnalyzer.Register(value.RegisterName).Cr == byte.MaxValue &&
++                    GuestStateLivenessAnalyzer.Register(copy.Destination).Gpr != 0)
++                    CrCopyFields.AddOrUpdate(copy, new System.Runtime.CompilerServices.StrongBox<byte>(
++                        ExtractedCrFields(function, block, i, copy.Destination)));
++        }
++    }
++
++    /// <summary>The block control falls or jumps to unconditionally from <paramref name="block"/>, or -1.</summary>
++    private static int SingleSuccessor(IReadOnlyList<IrBasicBlock> blocks, int block)
++    {
++        var instructions = blocks[block].Instructions;
++        switch (instructions.Count == 0 ? null : instructions[^1])
++        {
++            case IrJump jump:
++                for (var i = 0; i < blocks.Count; ++i) if (blocks[i].Label == jump.TargetLabel) return i;
++                return -1;
++            case IrBranch or IrReturn or IrJumpTable or IrIndirectJump or IrUndefined:
++                return -1;
++            default:
++                return block + 1 < blocks.Count ? block + 1 : -1;
++        }
++    }
++
++    private static byte ExtractedCrFields(IrFunction function, int startBlock, int start, string name)
++    {
++        var fields = 0;
++        // Names holding the copy, each with how far it has been rotated left.
++        var held = new Dictionary<string, int>(StringComparer.Ordinal) { [name] = 0 };
++        // A register (not a rotate temporary) holding the copy can be read by a callee, a caller or the next block,
++        // until a later definition of that register replaces it (another SSA version, or the name itself).
++        static bool Temporary(string held) => held.Contains("_rot", StringComparison.Ordinal);
++        var replaced = new HashSet<string>(StringComparer.Ordinal);
++        bool Exposed() => held.Keys.Any(held => !Temporary(held) && !replaced.Contains(held));
++        var blocks = function.Blocks;
++        var scanned = new HashSet<IrInstruction>(ReferenceEqualityComparer.Instance) { blocks[startBlock].Instructions[start] };
++        var visited = new HashSet<int> { startBlock };
++        for (var block = startBlock; ; )
++        {
++            var instructions = blocks[block].Instructions;
++            for (var index = block == startBlock ? start + 1 : 0; index < instructions.Count && held.Count != 0; ++index)
++            {
++                var instruction = instructions[index];
++                scanned.Add(instruction);
++                if (Exposed() && instruction switch
++                    {
++                        // A helper sees only its arguments (checked below) and its catalogued hidden reads.
++                        IrCall call when !GuestTargetParser.TryParseAddress(call.Target, out _) =>
++                            GuestHelperEffectCatalog.Analyze(call) is var effect &&
++                            ((effect.BoundaryFlags & GuestCallBoundaryFlags.RequiresCompleteContext) != 0 ||
++                             held.Keys.Any(name => !Temporary(name) && !replaced.Contains(name) &&
++                                 (GuestStateLivenessAnalyzer.Register(name).Gpr & effect.GprReadMask) != 0)),
++                        IrCall or IrIndirectCall or IrReturn or IrIndirectJump or IrJumpTable or IrUndefined => true,
++                        _ => false
++                    })
++                    return byte.MaxValue;
++                var uses = IrRegisterDataFlow.Uses(instruction).Where(held.ContainsKey).Distinct().ToList();
++                string? rotatedInto = null;
++                var by = 0;
++                if (uses.Count != 0)
++                {
++                    switch (instruction)
++                    {
++                        case IrBinary { Op: "rotl", Left.RegisterName: { } source, Right.Constant: long amount } rotate
++                            when uses.Count == 1 && uses[0] == source:
++                            rotatedInto = rotate.Destination;
++                            by = (held[source] + (int)(amount & 31)) & 31;
++                            break;
++                        case IrBinary { Op: "and", Left.RegisterName: { } source, Right.Constant: long mask }
++                            when uses.Count == 1 && uses[0] == source:
++                            var bits = System.Numerics.BitOperations.RotateRight((uint)mask, held[source]);
++                            for (var field = 0; field < 8; ++field)
++                                if ((bits & (0xF0000000u >> (4 * field))) != 0) fields |= 1 << field;
++                            break;
++                        default:
++                            return byte.MaxValue;
++                    }
++                }
++                foreach (var defined in IrRegisterDataFlow.Definitions(instruction))
++                {
++                    held.Remove(defined);
++                    replaced.Remove(defined);
++                    if (Temporary(defined)) continue;
++                    var register = RegisterNameUtils.HardwareBase(defined);
++                    foreach (var other in held.Keys)
++                        if (!Temporary(other) && RegisterNameUtils.HardwareBase(other) == register) replaced.Add(other);
++                }
++                if (rotatedInto is not null) held[rotatedInto] = by;
++            }
++            if (!Exposed()) break;
++            // Still in a register at the end of the block (mfcr, then the rlwinm after a branch target):
++            // follow an unconditional successor, a few blocks at most.
++            block = SingleSuccessor(blocks, block);
++            if (block < 0 || !visited.Add(block) || visited.Count > 4) return byte.MaxValue;
++        }
++
++        // A rotate temporary is the lifter's own (one rlwinm: rotate, then the and that consumes it), so it is dead
++        // past that and even when another rlwinm reuses its name. A replaced SSA version must not be read anywhere else.
++        foreach (var temporary in held.Keys.Where(Temporary).ToList()) held.Remove(temporary);
++        if (held.Count != 0)
++        {
++            foreach (var instruction in function.Blocks.SelectMany(static block => block.Instructions))
++                if (!scanned.Contains(instruction) && IrRegisterDataFlow.Uses(instruction).Any(held.ContainsKey))
++                    return byte.MaxValue;
++        }
++        return (byte)fields;
++    }
++
++    private static GuestStateMask TransferHelper(IrCall call, GuestStateMask live)
++    {
++        var effect = GuestHelperEffectCatalog.Analyze(call);
++        if ((effect.BoundaryFlags & GuestCallBoundaryFlags.RequiresCompleteContext) != 0) return Everything;
++        var reads = new GuestStateMask(effect.GprReadMask, effect.FprReadMask, 0, effect.ReadsXer, effect.ReadsCtr,
++            effect.ReadsLr, effect.ReadsFpscr, 0, 0);
++        foreach (var argument in call.Arguments)
++            if (argument.Kind == "register") reads = reads.Union(GuestStateLivenessAnalyzer.Register(argument.RegisterName));
++        var destination = GuestStateLivenessAnalyzer.Register(call.Destination);
++        // A CR helper returns the whole packed CR (the runtime helper ABI); what it changes is below.
++        var kills = destination.Cr == byte.MaxValue ? destination with { Cr = 0 } : destination;
++        byte Field(int argument) =>
++            call.Arguments.Count > argument && call.Arguments[argument].Constant is long value ? (byte)(1 << ((int)value & 7)) : byte.MaxValue;
++        byte BitField(int argument) =>
++            call.Arguments.Count > argument && call.Arguments[argument].Constant is long value ? (byte)(1 << (((int)value & 31) / 4)) : byte.MaxValue;
++        switch (call.Target)
++        {
++            case "PPC_CrSetBit":
++                // One bit of one field: the field passes through.
++                break;
++            case "PPC_CrLogical":
++                // crxor b,b,b / crandc b,b,b (clear) and creqv b,b,b / crorc b,b,b (set) do not depend on b:
++                // "crclr 6" before a varargs call is crxor 6,6,6.
++                var constantResult = call.Arguments.Count > 3 &&
++                    call.Arguments[0].Constant is 1 or 2 or 5 or 6 &&
++                    call.Arguments[2].Constant is long left && call.Arguments[3].Constant == left;
++                if (!constantResult) reads = reads with { Cr = (byte)(BitField(2) | BitField(3)) };
++                break;
++            case "PPC_Mcrf":
++                kills = kills with { Cr = Field(0) == byte.MaxValue ? (byte)0 : Field(0) };
++                reads = reads with { Cr = Field(1) };
++                break;
++            default:
++                // Compares into a field, mcrxr, mcrfs, stwcx.: the field is written whole; a read mask of all
++                // eight fields there only means "keeps the others".
++                var written = effect.CrWriteMask;
++                if (written != 0 && (written & (written - 1)) == 0) kills = kills with { Cr = written };
++                else if (effect.CrReadMask != 0) reads = reads with { Cr = effect.CrReadMask };
++                if (call.Target == "PPC_WriteSpr" && effect.WritesCtr) kills = kills with { Ctr = true };
++                break;
++        }
++        return live.Except(kills).Union(reads);
++    }
++
++    internal static bool IsThunk(uint address)
++    {
++        var thunks = GuestSaveRestoreThunks.Current;
++        static bool In(GuestSaveRestoreThunkRange? range, uint address) =>
++            range is not null && address >= range.BaseAddress &&
++            address <= range.BaseAddress + (uint)((range.LastRegister - range.FirstRegister) * 4);
++        return In(thunks.SaveGpr, address) || In(thunks.RestGpr, address) ||
++               In(thunks.SaveFpr, address) || In(thunks.RestFpr, address);
++    }
++
++    /// <summary>CR fields a body can make its CR local differ from CpuContext with (its own writes, and
++    /// state-free calls whose results land in the caller's registers).</summary>
++    public static byte CrFieldsWritten(IrFunction function, IReadOnlyDictionary<uint, GuestAbiContract> contracts,
++        Func<uint, bool> mayCallStateFree)
++    {
++        var fields = 0;
++        foreach (var instruction in function.Blocks.SelectMany(static block => block.Instructions))
++        {
++            switch (instruction)
++            {
++                case IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target):
++                    if (mayCallStateFree(target))
++                        fields |= contracts.TryGetValue(target, out var contract) ? contract.CrPossibleWriteMask : byte.MaxValue;
++                    break;
++                case IrCall call:
++                {
++                    var effect = GuestHelperEffectCatalog.Analyze(call);
++                    fields |= effect.CrWriteMask;
++                    if (effect.CrWriteMask == 0 && GuestStateLivenessAnalyzer.Register(call.Destination).Cr != 0) fields |= byte.MaxValue;
++                    break;
++                }
++                case IrIndirectCall or IrIndirectJump or IrUndefined or IrPhi:
++                    break;
++                default:
++                    fields |= GuestStateLivenessAnalyzer.Writes(instruction).Cr;
++                    break;
++            }
++        }
++        return (byte)fields;
++    }
++}
++
++/// <summary>
++/// KartPad: drops, before a direct call, the write-back of a dirty volatile register (r0, r3-r12, f0-f13, CTR,
++/// the CR local) that the callee never reads (<see cref="GuestVolatileUseAnalyzer"/>) and that the caller does
++/// not read after the call either, unless the callee definitely overwrites it. The register keeps a marker line
++/// (<see cref="GuestNonvolatilePreservationAnalyzer.UnpublishedMarker"/>), which translate-mod and the builder can
++/// put back. Installed by translate-recursive only; <c>KARTPAD_VOLATILE_FLUSH_ELISION=0</c> turns it off.
++/// What is live at a body's returns: everything but the return write-back candidates no caller reads
++/// (<see cref="GuestReturnWriteBackAnalyzer"/>), the same assumption the return trimming makes.
++/// </summary>
++public static class GuestVolatileUse
++{
++    public static bool Enabled { get; } = Environment.GetEnvironmentVariable("KARTPAD_VOLATILE_FLUSH_ELISION") != "0";
++
++    /// <summary>
++    /// Marker of a skipped publish that holds only because no caller reads the register after this body returns
++    /// (the return write-back analysis). translate-mod puts these back with the return's own
++    /// (<see cref="GuestReturnWriteBack.Restore"/>); the plain <see cref="GuestNonvolatilePreservationAnalyzer.UnpublishedMarker"/>
++    /// ones hold whatever the callers read, so a restore leaves them.
++    /// </summary>
++    public const string ExitDependentMarker = "// kp-nx: ";
++
++    private static IReadOnlyDictionary<uint, GuestStateMask>? _uses;
++    private static IReadOnlyDictionary<uint, GuestStateMask> _exitDead = new Dictionary<uint, GuestStateMask>();
++    private static GuestPreservationCallPolicy? _policy;
++
++    public static bool Installed => Enabled && _uses is not null;
++
++    public static void Install(
++        IReadOnlyDictionary<uint, GuestStateMask> uses, IReadOnlyDictionary<uint, GuestStateMask> exitDead,
++        GuestPreservationCallPolicy policy)
++    {
++        _uses = uses;
++        _exitDead = exitDead;
++        _policy = policy;
++    }
++
++    public static (GuestStateMask Reads, GuestStateMask Kills) Effect(uint target) =>
++        GuestVolatileUseAnalyzer.Effect(target, _uses!, _policy!);
++
++    /// <summary>What is live after each direct call of <paramref name="function"/>; null when not installed.</summary>
++    public static Dictionary<IrInstruction, GuestStateMask>? LiveAfterCalls(IrFunction function, uint entryPoint, bool everythingLiveAtExit)
++    {
++        if (!Installed) return null;
++        var exit = everythingLiveAtExit
++            ? GuestVolatileUseAnalyzer.Tracked
++            : GuestVolatileUseAnalyzer.Tracked.Except(_exitDead.GetValueOrDefault(entryPoint));
++        var live = new Dictionary<IrInstruction, GuestStateMask>(ReferenceEqualityComparer.Instance);
++        GuestVolatileUseAnalyzer.Solve(function, exit, Effect, live);
++        return live;
++    }
++
++    /// <summary>
++    /// The tracked registers a call to <paramref name="target"/> need not publish, given what is live after it and
++    /// the CR fields the caller writes. CR is all eight fields or none: the local is the packed register.
++    /// </summary>
++    public static GuestStateMask Unpublishable(uint target, GuestStateMask liveAfter, byte crFieldsWritten)
++    {
++        if (!Installed) return GuestStateMask.Empty;
++        var (reads, kills) = Effect(target);
++        var keep = reads.Union(liveAfter.Except(kills));
++        var skip = GuestVolatileUseAnalyzer.Tracked.Except(keep);
++        return skip with { Cr = (crFieldsWritten & keep.Cr) == 0 ? byte.MaxValue : (byte)0 };
++    }
++}
+diff --git a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.EmitInstruction.cs b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.EmitInstruction.cs
+index b755d21..8f42b2b 100644
+--- a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.EmitInstruction.cs
++++ b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.EmitInstruction.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Linq;
+ using System.Text;
+@@ -367,7 +367,22 @@ public sealed partial class CxxLinearCodeGenerator
+                         // the callee contract does not mention it.
+                         boundarySync = boundarySync.WithFpr(1);
+                     }
+-                    AppendFlush(sb, pad, boundarySync);
++                    // KartPad: r14-r31 the callee preserves and never uses stay in host registers; CpuContext keeps
++                    // its older value, which the callee saves and restores unchanged (GuestNonvolatileConsumption).
++                    var unpublished = usesStateFreeCall || argumentNormalization.Length != 0 || resumesThroughLinkRegister
++                        ? 0u
++                        : GuestNonvolatileConsumption.UnpublishedAcrossCall(addr);
++                    var flushSync = unpublished == 0
++                        ? boundarySync
++                        : boundarySync with
++                        {
++                            FlushGprMask = boundarySync.FlushGprMask & ~unpublished,
++                            UnpublishedGprMask = unpublished
++                        };
++                    // KartPad: nor the volatile registers the callee never reads and this body does not read after it.
++                    if (!usesStateFreeCall && argumentNormalization.Length == 0 && !resumesThroughLinkRegister)
++                        flushSync = WithoutUnreadVolatiles(flushSync, ins, addr);
++                    AppendFlush(sb, pad, flushSync);
+                     sb.Append(argumentNormalization);
+                     if (usesStateFreeCall)
+                     {
+diff --git a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.RegisterResidency.cs b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.RegisterResidency.cs
+index f14720a..6377053 100644
+--- a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.RegisterResidency.cs
++++ b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.RegisterResidency.cs
+@@ -35,6 +35,11 @@ public sealed partial class CxxLinearCodeGenerator
+         // see, so it keeps the old write-back-everything-written behaviour.
+         private readonly string? _entryLabel;
+         private readonly bool _conservative;
++        // KartPad: registers a plain return leaves unpublished (GuestReturnWriteBackAnalyzer), and the GPRs some
++        // boundary of this body may publish (a nonvolatile one a body never publishes before its exit still holds
++        // its entry value in CpuContext there, so a preserving return need not write it back).
++        private GuestStateMask _returnDead;
++        private uint _flushedGprs;
+         private Dictionary<string, BlockSummary>? _blocks;
+         private Dictionary<string, DirtySet>? _blockIn;
+         private BlockSummary? _activeBlock;
+@@ -119,8 +124,18 @@ public sealed partial class CxxLinearCodeGenerator
+             _conservative = conservative;
+         }
+ 
+-        public static RegisterResidency CreateRecorder(string? entryLabel = null, bool conservative = false) =>
+-            new(true, entryLabel, conservative) { _blocks = new Dictionary<string, BlockSummary>(StringComparer.OrdinalIgnoreCase) };
++        // KartPad: the CR fields this body itself writes (GuestVolatileUseAnalyzer.CrFieldsWritten): its CR local can
++        // differ from CpuContext only in these, so a return need not publish it when no caller reads any of them.
++        private byte _crFieldsWritten = byte.MaxValue;
++
++        public static RegisterResidency CreateRecorder(string? entryLabel = null, bool conservative = false, GuestStateMask returnDead = default,
++            byte crFieldsWritten = byte.MaxValue) =>
++            new(true, entryLabel, conservative)
++            {
++                _blocks = new Dictionary<string, BlockSummary>(StringComparer.OrdinalIgnoreCase),
++                _returnDead = conservative ? default : returnDead,
++                _crFieldsWritten = crFieldsWritten == 0 ? byte.MaxValue : crFieldsWritten
++            };
+ 
+         public RegisterResidency Snapshot()
+         {
+@@ -136,6 +151,11 @@ public sealed partial class CxxLinearCodeGenerator
+             snapshot._writesCtr = _writesCtr;
+             snapshot._writesXer = _writesXer;
+             snapshot._blocks = _blocks;
++            snapshot._crFieldsWritten = _crFieldsWritten;
++            snapshot._returnDead = _returnDead with
++            {
++                Gpr = _returnDead.Gpr & ~(_flushedGprs & GuestNonvolatilePreservationAnalyzer.ConsumableGprMask)
++            };
+             snapshot._blockIn = SolveDirtyEntryStates(snapshot.WrittenSet());
+             return snapshot;
+         }
+@@ -426,35 +446,52 @@ public sealed partial class CxxLinearCodeGenerator
+         /// this frame (<paramref name="leavesFrame"/> false) leaves them clean afterwards; one that returns or
+         /// tail-dispatches must not change the state the sibling paths of the block see.
+         /// </summary>
+-        public void AppendFlush(StringBuilder sb, string pad, ResidencyBoundarySync sync, bool leavesFrame)
++        public void AppendFlush(StringBuilder sb, string pad, ResidencyBoundarySync sync, bool leavesFrame, GuestStateMask dead = default)
+         {
+             var dirty = CurrentDirty();
+             if (!_recording)
+             {
+                 // KartPad: a clean register leaves a blank line where its write-back was, so every later line
+                 // of the body keeps its number and the sample PGO profiles still map (as b73 does for reloads).
++                string Marker(bool exitDependent) =>
++                    exitDependent ? GuestVolatileUse.ExitDependentMarker : GuestNonvolatilePreservationAnalyzer.UnpublishedMarker;
+                 foreach (var gpr in _writtenGprs)
+-                    if (sync.FlushesGpr(gpr))
++                    if (!sync.FlushesGpr(gpr) && (sync.UnpublishedGprMask & dirty.Gpr & (1u << gpr)) != 0)
++                    {
++                        sb.Append(pad).Append(Marker((sync.ExitDependent.Gpr & (1u << gpr)) != 0)).Append("ctx->gpr[")
++                            .Append(gpr).Append("] = ").Append(GprLocal(gpr)).AppendLine(";");
++                    }
++                    else if (sync.FlushesGpr(gpr))
+                     {
+                         if ((dirty.Gpr & (1u << gpr)) != 0)
+-                            sb.Append(pad).Append("ctx->gpr[").Append(gpr).Append("] = ").Append(GprLocal(gpr)).AppendLine(";");
++                            sb.Append(pad).Append((dead.Gpr & (1u << gpr)) != 0 ? GuestReturnWriteBack.DeadMarker : "").Append("ctx->gpr[").Append(gpr).Append("] = ").Append(GprLocal(gpr)).AppendLine(";");
+                         else
+                             sb.AppendLine();
+                     }
+                 foreach (var fpr in _writtenFprs)
+-                    if (sync.FlushesFpr(fpr))
++                    if (!sync.FlushesFpr(fpr) && (sync.UnpublishedFprMask & dirty.Fpr & (1u << fpr)) != 0)
++                    {
++                        sb.Append(pad).Append(Marker((sync.ExitDependent.Fpr & (1u << fpr)) != 0)).Append("ctx->fpr[").Append(fpr).Append("] = ").Append(FprLocal(fpr)).AppendLine(";");
++                    }
++                    else if (sync.FlushesFpr(fpr))
+                     {
+                         if ((dirty.Fpr & (1u << fpr)) != 0)
+-                            sb.Append(pad).Append("ctx->fpr[").Append(fpr).Append("] = ").Append(FprLocal(fpr)).AppendLine(";");
++                            sb.Append(pad).Append((dead.Fpr & (1u << fpr)) != 0 ? GuestReturnWriteBack.DeadMarker : "").Append("ctx->fpr[").Append(fpr).Append("] = ").Append(FprLocal(fpr)).AppendLine(";");
+                         else
+                             sb.AppendLine();
+                     }
+-                if (_writesCr && sync.FlushesCr) sb.AppendLine((dirty.Flags & CrBit) != 0 ? $"{pad}ctx->cr = {CrLocal};" : "");
+-                if (_writesCtr && sync.FlushesCtr) sb.AppendLine((dirty.Flags & CtrBit) != 0 ? $"{pad}ctx->ctr = {CtrLocal};" : "");
++                var crDead = dead.Cr != 0 && (_crFieldsWritten & ~dead.Cr) == 0;
++                if (_writesCr && !sync.FlushesCr && sync.UnpublishedCr && (dirty.Flags & CrBit) != 0)
++                    sb.AppendLine($"{pad}{Marker(sync.ExitDependent.Cr != 0)}ctx->cr = {CrLocal};");
++                if (_writesCr && sync.FlushesCr) sb.AppendLine((dirty.Flags & CrBit) != 0 ? $"{pad}{(crDead ? GuestReturnWriteBack.DeadMarker : "")}ctx->cr = {CrLocal};" : "");
++                if (_writesCtr && !sync.FlushesCtr && sync.UnpublishedCtr && (dirty.Flags & CtrBit) != 0)
++                    sb.AppendLine($"{pad}{Marker(sync.ExitDependent.Ctr)}ctx->ctr = {CtrLocal};");
++                if (_writesCtr && sync.FlushesCtr) sb.AppendLine((dirty.Flags & CtrBit) != 0 ? $"{pad}{(dead.Ctr ? GuestReturnWriteBack.DeadMarker : "")}ctx->ctr = {CtrLocal};" : "");
+                 if (_writesXer && sync.FlushesXer) sb.AppendLine((dirty.Flags & XerBit) != 0 ? $"{pad}ctx->xer = {XerLocal};" : "");
+             }
+ 
+             if (leavesFrame) return;
++            _flushedGprs |= sync.FlushGprMask;
+             var flushed = new DirtySet { Gpr = sync.FlushGprMask, Fpr = sync.FlushFprMask };
+             if (sync.FlushesCr) flushed.Flags |= CrBit;
+             if (sync.FlushesCtr) flushed.Flags |= CtrBit;
+@@ -462,6 +499,14 @@ public sealed partial class CxxLinearCodeGenerator
+             NoteClean(flushed);
+         }
+ 
++        /// <summary>
++        /// KartPad: write-back at a plain return. As the exit flush, except that the store of a register no caller
++        /// reads after the call is written as a comment (GuestReturnWriteBack.DeadMarker): one line as before, so
++        /// line numbers hold for the sample PGO profiles, and translate-mod can put a store back.
++        /// </summary>
++        public void AppendReturnFlush(StringBuilder sb, string pad) =>
++            AppendFlush(sb, pad, ResidencyBoundarySync.Full, leavesFrame: true, _returnDead);
++
+         /// <summary>
+         /// Reloads the full localized set after a boundary returns, unconditionally: a callee can
+         /// change any volatile register and a nonvolatile one too if it restores it itself.
+@@ -538,6 +583,20 @@ public sealed partial class CxxLinearCodeGenerator
+             FlushesXer: true,
+             ReloadsXer: false);
+ 
++        /// <summary>
++        /// KartPad: r14-r31 left out of <see cref="FlushGprMask"/> because the callee preserves and never uses them;
++        /// a dirty one is written as a marker comment instead (GuestNonvolatilePreservationAnalyzer.UnpublishedMarker).
++        /// </summary>
++        public uint UnpublishedGprMask { get; init; }
++
++        /// <summary>KartPad: as <see cref="UnpublishedGprMask"/>, for volatile FPRs, the CR local and CTR (GuestVolatileUse).</summary>
++        public uint UnpublishedFprMask { get; init; }
++        public bool UnpublishedCr { get; init; }
++        public bool UnpublishedCtr { get; init; }
++
++        /// <summary>KartPad: the unpublished registers whose marker is GuestVolatileUse.ExitDependentMarker.</summary>
++        public GuestStateMask ExitDependent { get; init; }
++
+         /// <summary>
+         /// GPRs whose reload is skipped although <see cref="ReloadGprMask"/> names them: the callee returns
+         /// them unchanged (GuestNonvolatilePreservationAnalyzer). Flushes are unaffected.
+@@ -620,6 +679,52 @@ public sealed partial class CxxLinearCodeGenerator
+     [ThreadStatic]
+     private static RegisterResidency? _activeResidency;
+ 
++    /// <summary>KartPad: what is live after each direct call of the body being emitted (GuestVolatileUse), or null.</summary>
++    [ThreadStatic]
++    private static Dictionary<Translator.Core.Ir.IrInstruction, GuestStateMask>? _volatileLiveAfterCalls;
++
++    /// <summary>KartPad: as <see cref="_volatileLiveAfterCalls"/>, with every tracked register live at the returns.</summary>
++    [ThreadStatic]
++    private static Dictionary<Translator.Core.Ir.IrInstruction, GuestStateMask>? _volatileLiveAfterCallsAnyExit;
++
++    [ThreadStatic]
++    private static byte _crFieldsWritten;
++
++    /// <summary>
++    /// KartPad: <paramref name="sync"/> without the volatile registers a direct call to <paramref name="target"/> need
++    /// not publish (GuestVolatileUse); they keep a marker line when dirty.
++    /// </summary>
++    private static ResidencyBoundarySync WithoutUnreadVolatiles(ResidencyBoundarySync sync, Translator.Core.Ir.IrInstruction call, uint target)
++    {
++        if (_activeResidency is null || _volatileLiveAfterCalls is null ||
++            !_volatileLiveAfterCalls.TryGetValue(call, out var liveAfter))
++            return sync;
++        var skip = GuestVolatileUse.Unpublishable(target, liveAfter, _crFieldsWritten);
++        var gpr = sync.FlushGprMask & skip.Gpr;
++        var fpr = sync.FlushFprMask & skip.Fpr;
++        var cr = sync.FlushesCr && skip.Cr != 0;
++        var ctr = sync.FlushesCtr && skip.Ctr;
++        if (gpr == 0 && fpr == 0 && !cr && !ctr) return sync;
++        // What of it rests on the callers not reading a register after this body returns.
++        var robust = _volatileLiveAfterCallsAnyExit is not null &&
++                     _volatileLiveAfterCallsAnyExit.TryGetValue(call, out var liveAfterAnyExit)
++            ? GuestVolatileUse.Unpublishable(target, liveAfterAnyExit, _crFieldsWritten)
++            : GuestStateMask.Empty;
++        return sync with
++        {
++            ExitDependent = sync.ExitDependent.Union(new GuestStateMask(gpr & ~robust.Gpr, fpr & ~robust.Fpr,
++                (byte)(cr && robust.Cr == 0 ? byte.MaxValue : 0), false, ctr && !robust.Ctr, false, false, 0, 0)),
++            FlushGprMask = sync.FlushGprMask & ~gpr,
++            UnpublishedGprMask = sync.UnpublishedGprMask | gpr,
++            FlushFprMask = sync.FlushFprMask & ~fpr,
++            UnpublishedFprMask = sync.UnpublishedFprMask | fpr,
++            FlushesCr = sync.FlushesCr && !cr,
++            UnpublishedCr = sync.UnpublishedCr || cr,
++            FlushesCtr = sync.FlushesCtr && !ctr,
++            UnpublishedCtr = sync.UnpublishedCtr || ctr
++        };
++    }
++
+     private static void AppendFlush(StringBuilder sb, string pad)
+     {
+         if (_activeResidency is { } residency) residency.AppendFlush(sb, pad);
+@@ -641,6 +746,11 @@ public sealed partial class CxxLinearCodeGenerator
+         if (_activeResidency is { } residency) residency.AppendFlush(sb, pad, ResidencyBoundarySync.Full, leavesFrame: true);
+     }
+ 
++    private static void AppendReturnFlush(StringBuilder sb, string pad)
++    {
++        if (_activeResidency is { } residency) residency.AppendReturnFlush(sb, pad);
++    }
++
+     private static void AppendReload(StringBuilder sb, string pad, ResidencyBoundarySync sync)
+     {
+         if (_activeResidency is { } residency) residency.AppendReload(sb, pad, sync);
+diff --git a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.StateFreeAbi.cs b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.StateFreeAbi.cs
+index f8adb30..3c564c4 100644
+--- a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.StateFreeAbi.cs
++++ b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.StateFreeAbi.cs
+@@ -136,8 +136,18 @@ public sealed partial class CxxLinearCodeGenerator
+         System.Numerics.BitOperations.PopCount(
+             (uint)(contract.HidReadBeforeWriteMask | contract.HidPossibleWriteMask));
+ 
++    /// <summary>
++    /// KartPad: argument registers a state-free call may fill. Every input is one 8-byte value (PPC_FPR is a
++    /// union with an integer member, so not an HFA), so AArch64 passes eight in x0-x7; Windows x64 has four.
++    /// The Switch build is AArch64; <c>KARTPAD_STATE_FREE_INPUTS=4</c> restores the old budget.
++    /// </summary>
++    public static int StateFreeInputBudget { get; } =
++        int.TryParse(Environment.GetEnvironmentVariable("KARTPAD_STATE_FREE_INPUTS"), out var budget) && budget is >= 0 and <= 8
++            ? budget
++            : 8;
++
+     private static bool StateFreeFitsNativeRegisterBudget(GuestAbiContract contract) =>
+-        StateFreeInputCount(contract) <= 4 && StateFreeOutputCount(contract) <= 2;
++        StateFreeInputCount(contract) <= StateFreeInputBudget && StateFreeOutputCount(contract) <= 2;
+ 
+     // Do not use Clang's __regcall here: a state-free callee using host r12 as scratch once collided
+     // with a caller that kept the guest-memory page table live in r12, crashing at address 0x4808. The
+diff --git a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.cs b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.cs
+index 874f9dd..43d2ae5 100644
+--- a/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.cs
++++ b/translator/src/Translator.Core/CodeGen/CxxLinearCodeGenerator.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Linq;
+ using System.Text;
+@@ -414,7 +414,7 @@ public sealed partial class CxxLinearCodeGenerator
+                             break;
+ 
+                         case IrReturn ret:
+-                            AppendExitFlush(body, "    ");
++                            AppendReturnFlush(body, "    ");
+                             body.AppendLine("    return;");
+                             break;
+ 
+@@ -524,7 +524,31 @@ public sealed partial class CxxLinearCodeGenerator
+             // A body that can resume through a local LR-continuation label has CFG edges the dirty-register
+             // analysis does not model, so it keeps the write-back-everything-written behaviour. KartPad keys
+             // this on needsInstructionContinuationLabels, a superset of upstream's continuationCallCount > 0.
+-            var recorder = RegisterResidency.CreateRecorder(func.EntryLabel, conservative: needsInstructionContinuationLabels);
++            // KartPad: the state-free clone is rewritten from this body's text and maps its return write-backs
++            // to native results, so a function with such a variant keeps every one of them. So does mod code:
++            // a hook's caller resumes with every register live.
++            if (emitModRegistration)
++            {
++                GuestReturnWriteBack.CollectModBody(entryPoint, func,
++                    cxxName.StartsWith("rr_overlay_", StringComparison.Ordinal) ? GuestReturnWriteBack.ModBodyKind.Overlay
++                    : moduleLinkBase.HasValue ? GuestReturnWriteBack.ModBodyKind.Module
++                    : GuestReturnWriteBack.ModBodyKind.Continuation,
++                    guestAbiContracts);
++            }
++            var keepsEveryWriteBack = emitModRegistration || emitStateFreeLeafVariant || stateFreeEntryVariants.Count != 0;
++            var returnDead = keepsEveryWriteBack ? default : GuestReturnWriteBack.DeadAtReturn(entryPoint);
++            // KartPad: what is live after each direct call, for the volatile flush elision. Base code only, and not
++            // a body a state-free clone is rewritten from.
++            _volatileLiveAfterCalls = keepsEveryWriteBack || needsInstructionContinuationLabels
++                ? null
++                : GuestVolatileUse.LiveAfterCalls(func, entryPoint, everythingLiveAtExit: false);
++            // The same with every register live at the returns: a skip that holds there survives any restore.
++            _volatileLiveAfterCallsAnyExit = _volatileLiveAfterCalls is null
++                ? null
++                : GuestVolatileUse.LiveAfterCalls(func, entryPoint, everythingLiveAtExit: true);
++            _crFieldsWritten = GuestVolatileUseAnalyzer.CrFieldsWritten(func, guestAbiContracts, target =>
++                stateFreeCallSymbols.ContainsKey(target) || stateFreeCallSiteVariants.Values.Any(variant => variant.Target == target));
++            var recorder = RegisterResidency.CreateRecorder(func.EntryLabel, conservative: needsInstructionContinuationLabels, returnDead, _crFieldsWritten);
+             EmitFunctionBody(recorder, bodyBufferBaseLength, discardResult: true);
+             var discovered = recorder.Snapshot();
+             if (!discovered.IsEmpty)
+@@ -541,6 +565,8 @@ public sealed partial class CxxLinearCodeGenerator
+ 
+         sb.AppendLine(FunctionDefinitionSignature(implementationName));
+         sb.AppendLine(EmitFunctionBody(residencyOwnsPrimaryBody ? residency : null, bodyBufferBaseLength));
++        _volatileLiveAfterCalls = null;
++        _volatileLiveAfterCallsAnyExit = null;
+ 
+         var aliasName = $"func_{entryPoint:X8}";
+         if (!emitModRegistration && !cxxName.Equals(aliasName, StringComparison.OrdinalIgnoreCase))
+diff --git a/translator/tests/Translator.Tests/AbiStackSaveRestoreCodeGenTests.cs b/translator/tests/Translator.Tests/AbiStackSaveRestoreCodeGenTests.cs
+index dcbf62f..f017c56 100644
+--- a/translator/tests/Translator.Tests/AbiStackSaveRestoreCodeGenTests.cs
++++ b/translator/tests/Translator.Tests/AbiStackSaveRestoreCodeGenTests.cs
+@@ -182,7 +182,8 @@ public class ResidentAbiCodeGenTests
+             })
+         });
+         var contract = new GuestAbiContract(
+-            GprReadBeforeWriteMask: 0x1Fu,
++            // KartPad: nine inputs, one over the AArch64 budget (CxxLinearCodeGenerator.StateFreeInputBudget).
++            GprReadBeforeWriteMask: 0x1FFu,
+             GprPossibleWriteMask: 1u << 3,
+             GprReturnMask: 1u << 3,
+             FprReadBeforeWriteMask: 0,
+diff --git a/translator/tests/Translator.Tests/GuestNonvolatileConsumptionTests.cs b/translator/tests/Translator.Tests/GuestNonvolatileConsumptionTests.cs
+new file mode 100644
+index 0000000..3975463
+--- /dev/null
++++ b/translator/tests/Translator.Tests/GuestNonvolatileConsumptionTests.cs
+@@ -0,0 +1,137 @@
++using System;
++using System.Collections.Generic;
++using Translator.Core.Analysis;
++using Translator.Core.Ir;
++using Xunit;
++
++namespace Translator.Tests;
++
++/// <summary>
++/// KartPad: which r14-r31 entry values a function uses (GuestNonvolatilePreservationAnalyzer.AnalyzeWithConsumption).
++/// Saving to the own frame and restoring is not a use; arithmetic, arguments and callees that use it are.
++/// </summary>
++public sealed class GuestNonvolatileConsumptionTests
++{
++    private const uint R30 = 1u << 30;
++    private const uint R31 = 1u << 31;
++
++    private static GuestPreservationCallPolicy Policy(IReadOnlySet<uint>? modOverridable = null) =>
++        new(new Dictionary<uint, GuestAbiContract>(), new HashSet<uint>(),
++            modOverridable ?? new HashSet<uint>(), new HashSet<uint>(), new HashSet<uint>());
++
++    private static IrFunction Function(string name, params IrInstruction[] instructions) =>
++        new(name, "entry", new[] { new IrBasicBlock("entry", instructions) });
++
++    private static IReadOnlyDictionary<uint, uint> Consumes(
++        Dictionary<uint, IrFunction> functions, GuestPreservationCallPolicy? policy = null)
++    {
++        GuestNonvolatilePreservationAnalyzer.AnalyzeWithConsumption(functions, policy ?? Policy(), out var consumes);
++        return consumes;
++    }
++
++    private static IrInstruction[] Saving(params IrInstruction[] body)
++    {
++        var list = new List<IrInstruction>
++        {
++            new IrStore(new IrAddress("r1", -16), IrValue.Register("r1"), 4),
++            new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(-16), "add"),
++            new IrStore(new IrAddress("r1", 12), IrValue.Register("r31"), 4),
++        };
++        list.AddRange(body);
++        list.Add(new IrLoad("r31", new IrAddress("r1", 12), 4));
++        list.Add(new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(16), "add"));
++        list.Add(new IrReturn(null));
++        return list.ToArray();
++    }
++
++    [Fact]
++    public void SaveAndRestoreIsNotAUse()
++    {
++        var consumes = Consumes(new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("f", Saving(
++                new IrAssign("r31", IrValue.Imm(5)),
++                new IrBinary("r3", IrValue.Register("r31"), IrValue.Imm(1), "add")))
++        });
++        Assert.Equal(0u, consumes[0x80001000u]);
++    }
++
++    [Fact]
++    public void ArithmeticOnTheEntryValueIsAUse()
++    {
++        var consumes = Consumes(new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("f",
++                new IrBinary("r3", IrValue.Register("r31"), IrValue.Imm(1), "add"),
++                new IrReturn(null))
++        });
++        Assert.NotEqual(0u, consumes[0x80001000u] & R31);
++        Assert.Equal(0u, consumes[0x80001000u] & R30);
++    }
++
++    [Fact]
++    public void ACopyIntoAnArgumentRegisterIsAUse()
++    {
++        // mr r3, r30 then return: the caller gets its own r30 back as the result.
++        var consumes = Consumes(new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("f", new IrAssign("r3", IrValue.Register("r30")), new IrReturn(null))
++        });
++        Assert.NotEqual(0u, consumes[0x80001000u] & R30);
++    }
++
++    [Fact]
++    public void HandingTheValueToACalleeThatUsesItIsAUse()
++    {
++        var consumes = Consumes(new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("caller",
++                new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
++                new IrReturn(null)),
++            [0x80002000u] = Function("callee",
++                new IrBinary("r3", IrValue.Register("r31"), IrValue.Imm(1), "add"),
++                new IrReturn(null)),
++        });
++        Assert.NotEqual(0u, consumes[0x80001000u] & R31);
++    }
++
++    [Fact]
++    public void AValueRedefinedBeforeTheCallIsNotHandedOn()
++    {
++        var consumes = Consumes(new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("caller", Saving(
++                new IrAssign("r31", IrValue.Imm(7)),
++                new IrCall("lr", "0x80002000", Array.Empty<IrValue>()))),
++            [0x80002000u] = Function("callee",
++                new IrBinary("r3", IrValue.Register("r31"), IrValue.Imm(1), "add"),
++                new IrReturn(null)),
++        });
++        Assert.Equal(0u, consumes[0x80001000u] & R31);
++    }
++
++    [Fact]
++    public void AModOverridableCalleeUsesEverything()
++    {
++        var consumes = Consumes(new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("caller",
++                new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
++                new IrReturn(null)),
++            [0x80002000u] = Function("callee", new IrReturn(null)),
++        }, Policy(new HashSet<uint> { 0x80002000u }));
++        Assert.Equal(GuestNonvolatilePreservationAnalyzer.ConsumableGprMask, consumes[0x80001000u]);
++    }
++
++    [Fact]
++    public void AStoreOutsideTheFrameIsAUse()
++    {
++        var consumes = Consumes(new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("f",
++                new IrStore(new IrAddress("r3", 8), IrValue.Register("r30"), 4),
++                new IrReturn(null))
++        });
++        Assert.NotEqual(0u, consumes[0x80001000u] & R30);
++    }
++}
+diff --git a/translator/tests/Translator.Tests/GuestReturnWriteBackTests.cs b/translator/tests/Translator.Tests/GuestReturnWriteBackTests.cs
+new file mode 100644
+index 0000000..fa908d5
+--- /dev/null
++++ b/translator/tests/Translator.Tests/GuestReturnWriteBackTests.cs
+@@ -0,0 +1,312 @@
++using Translator.Core.Analysis;
++using Translator.Core.Analysis.Representation;
++using Translator.Core.Analysis.Ssa;
++using Translator.Core.CodeGen;
++using Translator.Core.Ir;
++using Translator.Core.Representation;
++
++namespace Translator.Tests;
++
++/// <summary>
++/// KartPad: a return leaves out the volatile registers no caller reads after the call
++/// (GuestReturnWriteBackAnalyzer), and keeps the ones some caller does read.
++/// </summary>
++public sealed class GuestReturnWriteBackTests
++{
++    private const uint Callee = 0x80002000u;
++    private const uint R5 = 1u << 5;
++    private const uint R6 = 1u << 6;
++    private const uint R7 = 1u << 7;
++
++    private static IrFunction Function(string name, params IrInstruction[] instructions) =>
++        new(name, "entry", new[] { new IrBasicBlock("entry", instructions) });
++
++    private static GuestReturnWriteBackAnalyzer.Result Analyze(IrFunction caller) =>
++        GuestReturnWriteBackAnalyzer.Analyze(
++            new Dictionary<uint, IrFunction> { [0x80001000u] = caller },
++            new Dictionary<uint, GuestAbiContract>());
++
++    private static IrInstruction Use(string destination, string source) =>
++        new IrBinary(destination, IrValue.Register(source), IrValue.Imm(1), "add");
++
++    [Fact]
++    public void RegisterReadAfterTheCallIsDemandedFromTheCallee()
++    {
++        var result = Analyze(Function("reads_leftover",
++            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
++            Use("r3", "r5"),
++            new IrReturn(null)));
++
++        var dead = GuestReturnWriteBackAnalyzer.DeadAtReturn(result, Callee);
++        Assert.Equal(0u, dead.Gpr & R5);
++        Assert.NotEqual(0u, dead.Gpr & R7);
++        Assert.True(dead.Ctr);
++    }
++
++    [Fact]
++    public void RegisterWrittenBeforeItIsReadIsNotDemanded()
++    {
++        var result = Analyze(Function("defines_first",
++            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
++            new IrAssign("r5", IrValue.Imm(7)),
++            Use("r3", "r5"),
++            new IrReturn(null)));
++
++        Assert.Empty(result.Evidence);
++        Assert.Equal(GuestReturnWriteBackAnalyzer.Candidates, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, Callee));
++    }
++
++    [Fact]
++    public void ReturnValuesAndXerAreNeverCandidates()
++    {
++        var candidates = GuestReturnWriteBackAnalyzer.Candidates;
++        Assert.Equal(0u, candidates.Gpr & ((1u << 1) | (1u << 3) | (1u << 4) | 0xFFFFE000u));
++        Assert.Equal(0u, candidates.Fpr & ((1u << 1) | 0xFFFFC000u));
++        Assert.False(candidates.Xer);
++        // cr2-cr4 are nonvolatile.
++        Assert.Equal(0, candidates.Cr & 0x1C);
++    }
++
++    [Fact]
++    public void DemandReachesACalleeWhoseValueTheCallerReturnsUnchanged()
++    {
++        const uint middle = 0x80001100u;
++        const uint tail = 0x80001200u;
++        var functions = new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("reads_leftover",
++                new IrCall("lr", "0x80001100", Array.Empty<IrValue>()),
++                Use("r3", "r5"),
++                new IrReturn(null)),
++            // Tail call: whatever the callee leaves in r5 is what the caller of this function reads.
++            [middle] = Function("tail_calls", new IrCall("", "0x80001200", Array.Empty<IrValue>()), new IrReturn(null)),
++            [tail] = Function("writes_r5", Use("r5", "r5"), new IrReturn(null))
++        };
++        var result = GuestReturnWriteBackAnalyzer.Analyze(functions, new Dictionary<uint, GuestAbiContract>());
++        Assert.Equal(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, middle).Gpr & R5);
++        Assert.Equal(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, tail).Gpr & R5);
++        Assert.NotEqual(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, tail).Gpr & R6);
++        Assert.Contains(result.Chains[middle], site => site.Target == tail && (site.Through.Gpr & R5) != 0);
++    }
++
++    [Fact]
++    public void AFencedCalleeDoesNotHideAnEarlierCalleesValue()
++    {
++        // A fenced contract counts an indirect call as writing everything; the value may still pass through.
++        var fenced = new GuestAbiContract(0, uint.MaxValue, 0, 0, uint.MaxValue, 0, 0, byte.MaxValue, false, true,
++            false, true, false, true, GuestCallBoundaryFlags.RequiresCompleteContext, Array.Empty<uint>())
++        { GprDefiniteWriteMask = uint.MaxValue };
++        var result = GuestReturnWriteBackAnalyzer.Analyze(
++            new Dictionary<uint, IrFunction>
++            {
++                [0x80001000u] = Function("reads_through_fence",
++                    new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
++                    new IrCall("lr", "0x80003000", Array.Empty<IrValue>()),
++                    Use("r3", "r5"),
++                    new IrReturn(null))
++            },
++            new Dictionary<uint, GuestAbiContract> { [0x80003000u] = fenced });
++        Assert.Equal(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, Callee).Gpr & R5);
++    }
++
++    [Fact]
++    public void RestoreFollowsTheChainsInTheTable()
++    {
++        var directory = Directory.CreateTempSubdirectory("kp-return-chain").FullName;
++        try
++        {
++            File.WriteAllText(Path.Combine(directory, "func_80002000.cpp"), "    // kp-dead: ctx->gpr[5] = r5;\n");
++            File.WriteAllText(Path.Combine(directory, "func_80002100.cpp"),
++                "    // kp-nx: ctx->gpr[5] = r5;\n    // kp-nv: ctx->gpr[5] = r5;\n    // kp-dead: ctx->gpr[5] = r5;\n    // kp-dead: ctx->gpr[6] = r6;\n    // kp-dead: ctx->cr = cr;\n");
++            var table = Path.Combine(directory, GuestReturnWriteBack.FileName);
++            var functions = new Dictionary<uint, IrFunction>
++            {
++                [Callee] = Function("tail", new IrCall("", "0x80002100", Array.Empty<IrValue>()), new IrReturn(null)),
++                [0x80002100u] = Function("leaf", Use("r5", "r5"), Use("r6", "r6"), new IrReturn(null))
++            };
++            var analysis = GuestReturnWriteBackAnalyzer.Analyze(functions, new Dictionary<uint, GuestAbiContract>());
++            GuestReturnWriteBack.Write(table, new Dictionary<uint, GuestStateMask>
++            {
++                [Callee] = GuestReturnWriteBackAnalyzer.Candidates,
++                [0x80002100u] = GuestReturnWriteBackAnalyzer.Candidates
++            }, analysis);
++            Assert.NotNull(GuestReturnWriteBack.TryRead(table));
++            GuestReturnWriteBack.BaseFunctionsDirectory = directory;
++
++            Assert.True(GuestReturnWriteBack.Restore(Callee, GuestStateMask.Empty with { Gpr = R5 }));
++            Assert.Equal("    ctx->gpr[5] = r5;\n", File.ReadAllText(Path.Combine(directory, "func_80002000.cpp")));
++            Assert.Equal(
++                // A plain kp-nv skip holds whatever the callers read: only kp-nx and kp-dead come back.
++                "    ctx->gpr[5] = r5;\n    // kp-nv: ctx->gpr[5] = r5;\n    ctx->gpr[5] = r5;\n    // kp-dead: ctx->gpr[6] = r6;\n    // kp-dead: ctx->cr = cr;\n",
++                File.ReadAllText(Path.Combine(directory, "func_80002100.cpp")));
++        }
++        finally
++        {
++            GuestReturnWriteBack.BaseFunctionsDirectory = null;
++            Directory.Delete(directory, recursive: true);
++        }
++    }
++
++    [Fact]
++    public void AContinuationDemandsWhatItsOwnFunctionsCallersRead()
++    {
++        // Addresses no other test uses: the mod-body table is process-wide.
++        const uint leaf = 0x80AC1000u;
++        const uint owner = 0x80AC2000u;
++        const uint continuation = 0x80AC2010u;
++        const uint module = 0x80AC3000u;
++        var directory = Directory.CreateTempSubdirectory("kp-continuation").FullName;
++        var contracts = new Dictionary<uint, GuestAbiContract>();
++        try
++        {
++            var functions = new Dictionary<uint, IrFunction>
++            {
++                [leaf] = Function("writes_r5", Use("r5", "r5"), new IrReturn(null)),
++                [owner] = Function("owner", new IrReturn(null))
++            };
++            var analysis = GuestReturnWriteBackAnalyzer.Analyze(functions, contracts);
++            var table = Path.Combine(directory, GuestReturnWriteBack.FileName);
++            GuestReturnWriteBack.Write(table, new Dictionary<uint, GuestStateMask>
++            {
++                [leaf] = GuestReturnWriteBackAnalyzer.Candidates,
++                [owner] = GuestReturnWriteBackAnalyzer.Candidates
++            }, analysis);
++            GuestReturnWriteBack.TryRead(table);
++            GuestReturnWriteBack.Install(new Dictionary<uint, GuestStateMask> { [leaf] = GuestReturnWriteBackAnalyzer.Candidates });
++            var resumes = Function("rr_continue", new IrCall("", $"0x{leaf:X8}", Array.Empty<IrValue>()), new IrReturn(null));
++
++            bool LosesR5(Func<uint, uint?>? containing, bool moduleReadsAfterOwner)
++            {
++                GuestReturnWriteBack.ContainingBaseFunction = containing;
++                GuestReturnWriteBack.CollectModBody(continuation, resumes, GuestReturnWriteBack.ModBodyKind.Continuation, contracts);
++                if (moduleReadsAfterOwner)
++                    GuestReturnWriteBack.CollectModBody(module, Function("module",
++                        new IrCall("lr", $"0x{owner:X8}", Array.Empty<IrValue>()), Use("r3", "r5"), new IrReturn(null)),
++                        GuestReturnWriteBack.ModBodyKind.Module, contracts);
++                var lost = GuestReturnWriteBack.LeftoverReads()
++                    .Any(leftover => leftover.Target == leaf && (leftover.Registers.Gpr & R5) != 0);
++                GuestReturnWriteBack.CheckModCode();
++                return lost;
++            }
++
++            Assert.False(LosesR5(address => address is >= owner and < owner + 0x100 ? owner : null, false));
++            Assert.True(LosesR5(null, false));
++            Assert.True(LosesR5(address => address is >= owner and < owner + 0x100 ? owner : null, true));
++        }
++        finally
++        {
++            GuestReturnWriteBack.ContainingBaseFunction = null;
++            GuestReturnWriteBack.Install(new Dictionary<uint, GuestStateMask>());
++            Directory.Delete(directory, recursive: true);
++        }
++    }
++
++    [Fact]
++    public void RegisterReadAfterAnIndirectCallIsKeptByEveryFunction()
++    {
++        var result = Analyze(Function("reads_after_virtual_call",
++            new IrAssign("ctr", IrValue.Register("r12")),
++            new IrIndirectCall("lr", IrValue.Register("ctr"), Array.Empty<IrValue>()),
++            Use("r3", "r6"),
++            new IrReturn(null)));
++
++        Assert.NotEqual(0u, result.IndirectDemand.Gpr & R6);
++        Assert.Equal(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, 0x80123456u).Gpr & R6);
++        Assert.NotEqual(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, 0x80123456u).Gpr & R5);
++    }
++
++    [Fact]
++    public void TheDemandAfterAnIndirectCallConcernsOnlyAddressTakenFunctions()
++    {
++        var result = GuestReturnWriteBackAnalyzer.Analyze(
++            new Dictionary<uint, IrFunction>
++            {
++                [0x80001000u] = Function("reads_after_virtual_call",
++                    new IrIndirectCall("lr", IrValue.Register("ctr"), Array.Empty<IrValue>()),
++                    Use("r3", "r6"),
++                    new IrReturn(null))
++            },
++            new Dictionary<uint, GuestAbiContract>(),
++            addressTaken: address => address == 0x80123456u);
++        Assert.Equal(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, 0x80123456u, a => a == 0x80123456u).Gpr & R6);
++        Assert.NotEqual(0u, GuestReturnWriteBackAnalyzer.DeadAtReturn(result, 0x80654321u, a => a == 0x80123456u).Gpr & R6);
++    }
++
++    [Fact]
++    public void AddressTakenFindsDataWordsAndBuiltConstants()
++    {
++        var starts = new HashSet<uint> { 0x80004000u, 0x80005000u, 0x80006000u };
++        // A vtable word for 0x80004000 at offset 8 of the image.
++        var memory = new byte[16];
++        memory[8] = 0x80; memory[9] = 0x00; memory[10] = 0x40; memory[11] = 0x00;
++        // lis r12,0x8000; addi r12,r12,0x5000 builds 0x80005000; 0x80006000 is only ever called directly.
++        var body = Function("takes_address",
++            new IrAssign("r12", IrValue.Imm(unchecked((int)0x80000000u))),
++            new IrBinary("r12", IrValue.Register("r12"), IrValue.Imm(0x5000), "add"),
++            new IrCall("lr", "0x80006000", Array.Empty<IrValue>()),
++            new IrReturn(null));
++        var taken = GuestAddressTaken.Find(memory, 0x80000000u, starts, new[] { body });
++        Assert.Equal(new HashSet<uint> { 0x80004000u, 0x80005000u }, taken);
++    }
++
++    [Fact]
++    public void ReturnPublishesOnlyTheRegistersTheTableKeeps()
++    {
++        // Entry addresses no other test emits, so the process-wide table cannot change their output.
++        const uint trimmed = 0x80ABC000u;
++        const uint untrimmed = 0x80ABD000u;
++        var function = Function("writes_scratch",
++            Use("r5", "r5"),
++            Use("r3", "r3"),
++            new IrReturn(null));
++        GuestReturnWriteBack.Install(new Dictionary<uint, GuestStateMask>
++        {
++            [trimmed] = GuestReturnWriteBackAnalyzer.Candidates
++        });
++
++        string Emit(uint address) => new CxxLinearCodeGenerator().Emit(
++            address,
++            new SsaTransformer().Convert(function),
++            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
++            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()));
++
++        var kept = Emit(untrimmed);
++        Assert.Contains("ctx->gpr[3] = r3;", kept, StringComparison.Ordinal);
++        Assert.Contains("ctx->gpr[5] = r5;", kept, StringComparison.Ordinal);
++
++        var code = Emit(trimmed);
++        Assert.Contains("ctx->gpr[3] = r3;", code, StringComparison.Ordinal);
++        // The dropped store stays as a comment on its own line: line numbers (sample PGO) do not move, and
++        // translate-mod can put it back.
++        Assert.Contains("    // kp-dead: ctx->gpr[5] = r5;", code, StringComparison.Ordinal);
++        Assert.DoesNotContain("    ctx->gpr[5] = r5;", code, StringComparison.Ordinal);
++        Assert.Equal(kept.Split('\n').Length, code.Split('\n').Length);
++    }
++
++    [Fact]
++    public void RestorePutsTheNamedStoresBackIntoTheBaseFunctionFile()
++    {
++        var directory = Directory.CreateTempSubdirectory("kp-return-write-back").FullName;
++        try
++        {
++            var file = Path.Combine(directory, "func_80002000.cpp");
++            File.WriteAllText(file,
++                "    // kp-dead: ctx->gpr[0] = r0;\n    ctx->gpr[3] = r3;\n    // kp-dead: ctx->gpr[5] = r5;\n" +
++                "    // kp-dead: ctx->fpr[3] = f3;\n    // kp-dead: ctx->ctr = ctr;\n    return;\n");
++            GuestReturnWriteBack.BaseFunctionsDirectory = directory;
++
++            Assert.True(GuestReturnWriteBack.Restore(Callee, GuestStateMask.Empty with { Gpr = 1u, Fpr = 1u << 3 }));
++            Assert.Equal(
++                "    ctx->gpr[0] = r0;\n    ctx->gpr[3] = r3;\n    // kp-dead: ctx->gpr[5] = r5;\n" +
++                "    ctx->fpr[3] = f3;\n    // kp-dead: ctx->ctr = ctr;\n    return;\n",
++                File.ReadAllText(file));
++            // A function that was not emitted cannot be fixed: the caller reports it instead.
++            Assert.False(GuestReturnWriteBack.Restore(0x80003000u, GuestStateMask.Empty with { Gpr = 1u }));
++        }
++        finally
++        {
++            GuestReturnWriteBack.BaseFunctionsDirectory = null;
++            Directory.Delete(directory, recursive: true);
++        }
++    }
++}
+diff --git a/translator/tests/Translator.Tests/GuestVolatileUseTests.cs b/translator/tests/Translator.Tests/GuestVolatileUseTests.cs
+new file mode 100644
+index 0000000..85ffa92
+--- /dev/null
++++ b/translator/tests/Translator.Tests/GuestVolatileUseTests.cs
+@@ -0,0 +1,284 @@
++using Translator.Core.Analysis;
++using Translator.Core.Analysis.Representation;
++using Translator.Core.Analysis.Ssa;
++using Translator.Core.CodeGen;
++using Translator.Core.Ir;
++using Translator.Core.Representation;
++
++namespace Translator.Tests;
++
++/// <summary>
++/// KartPad: which volatile registers a function reads before writing them (GuestVolatileUseAnalyzer), and the call
++/// flush that leaves out the ones the callee never reads and the caller does not read afterwards (GuestVolatileUse).
++/// </summary>
++public sealed class GuestVolatileUseTests
++{
++    private const uint R0 = 1u;
++    private const uint R5 = 1u << 5;
++    private const uint R11 = 1u << 11;
++    private const uint R12 = 1u << 12;
++
++    // Addresses no other test emits: GuestVolatileUse is process-wide.
++    private const uint Trimmed = 0x80AF1000u;
++    private const uint Untrimmed = 0x80AF1100u;
++    private const uint Reader = 0x80AF2000u;
++    private const uint Writer = 0x80AF3000u;
++
++    private static readonly GuestAbiContract WritesR12 =
++        new(0, R12, 0, 0, 0, 0, 0, 0, false, false, false, false, false, false, GuestCallBoundaryFlags.None, Array.Empty<uint>())
++        { GprDefiniteWriteMask = R12 };
++
++    public GuestVolatileUseTests()
++    {
++        GuestVolatileUse.Install(
++            new Dictionary<uint, GuestStateMask> { [Reader] = GuestStateMask.Empty, [Writer] = GuestStateMask.Empty },
++            new Dictionary<uint, GuestStateMask> { [Trimmed] = GuestReturnWriteBackAnalyzer.Candidates with { Gpr = R12 } },
++            Policy(new Dictionary<uint, GuestAbiContract> { [Writer] = WritesR12 }));
++    }
++
++    private static GuestPreservationCallPolicy Policy(
++        IReadOnlyDictionary<uint, GuestAbiContract>? contracts = null, IReadOnlySet<uint>? modOverridable = null) =>
++        new(contracts ?? new Dictionary<uint, GuestAbiContract>(), new HashSet<uint>(),
++            modOverridable ?? new HashSet<uint>(), new HashSet<uint>(), new HashSet<uint>());
++
++    private static IrFunction Function(string name, params IrInstruction[] instructions) =>
++        new(name, "entry", new[] { new IrBasicBlock("entry", instructions) });
++
++    private static IrInstruction Use(string destination, string source) =>
++        new IrBinary(destination, IrValue.Register(source), IrValue.Imm(1), "add");
++
++    private static IrInstruction Call(uint target) => new IrCall("lr", $"0x{target:X8}", Array.Empty<IrValue>());
++
++    private static GuestStateMask Uses(IrFunction function, GuestPreservationCallPolicy? policy = null) =>
++        GuestVolatileUseAnalyzer.Analyze(new Dictionary<uint, IrFunction> { [0x80001000u] = function }, policy ?? Policy())[0x80001000u];
++
++    [Fact]
++    public void OnlyReadsBeforeWritesAreUses()
++    {
++        var uses = Uses(Function("f",
++            Use("r3", "r12"),
++            new IrAssign("r11", IrValue.Imm(4)),
++            Use("r4", "r11"),
++            new IrReturn(null)));
++        Assert.NotEqual(0u, uses.Gpr & R12);
++        Assert.Equal(0u, uses.Gpr & R11);
++        Assert.Equal(0, uses.Cr);
++        Assert.False(uses.Ctr);
++    }
++
++    [Fact]
++    public void AnIndirectCallReadsTheEabiArguments()
++    {
++        var uses = Uses(Function("virtual_call",
++            new IrIndirectCall("lr", IrValue.Register("ctr"), Array.Empty<IrValue>()),
++            new IrReturn(null)));
++        Assert.Equal(GuestVolatileUseAnalyzer.EabiArguments.Gpr, uses.Gpr);
++        Assert.Equal(GuestVolatileUseAnalyzer.EabiArguments.Fpr, uses.Fpr);
++        Assert.Equal(0x02, uses.Cr);
++        Assert.True(uses.Ctr);
++        Assert.Equal(0u, uses.Gpr & (R0 | R11 | R12));
++    }
++
++    [Fact]
++    public void UsesFollowDirectCallsAndStopAtWrites()
++    {
++        var functions = new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("hands_on", Call(0x80001200u), new IrReturn(null)),
++            [0x80001100u] = Function("defines_first", new IrAssign("r12", IrValue.Imm(1)), Call(0x80001200u), new IrReturn(null)),
++            [0x80001200u] = Function("reads_r12", Use("r3", "r12"), new IrReturn(null))
++        };
++        var uses = GuestVolatileUseAnalyzer.Analyze(functions, Policy());
++        Assert.NotEqual(0u, uses[0x80001000u].Gpr & R12);
++        Assert.Equal(0u, uses[0x80001100u].Gpr & R12);
++    }
++
++    [Fact]
++    public void AModOverridableCalleeReadsEverything()
++    {
++        var functions = new Dictionary<uint, IrFunction>
++        {
++            [0x80001000u] = Function("caller", Call(0x80001200u), new IrReturn(null)),
++            [0x80001200u] = Function("callee", new IrReturn(null))
++        };
++        var uses = GuestVolatileUseAnalyzer.Analyze(functions, Policy(modOverridable: new HashSet<uint> { 0x80001200u }));
++        Assert.Equal(GuestVolatileUseAnalyzer.Tracked, uses[0x80001000u]);
++    }
++
++    [Fact]
++    public void PartialCrWritesAndComparesDoNotReadCr()
++    {
++        // crclr 4*cr1+eq, the compare into cr0, and the three-instruction lifting of mtcrf 0x80, r5.
++        var uses = Uses(Function("cr_writes",
++            new IrCall("cr", "PPC_CrSetBit", new[] { IrValue.Imm(6), IrValue.Imm(0) }),
++            new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
++            new IrBinary("r5_mtcrf_src", IrValue.Register("r5"), IrValue.Imm(unchecked((int)0xF0000000u)), "and"),
++            new IrBinary("r5_mtcrf_preserve", IrValue.Register("cr"), IrValue.Imm(0x0FFFFFFF), "and"),
++            new IrBinary("cr", IrValue.Register("r5_mtcrf_preserve"), IrValue.Register("r5_mtcrf_src"), "or"),
++            new IrReturn(null)));
++        Assert.Equal(0, uses.Cr);
++        Assert.NotEqual(0u, uses.Gpr & R5);
++    }
++
++    [Fact]
++    public void MfcrAndABranchReadCr()
++    {
++        Assert.Equal(byte.MaxValue, Uses(Function("mfcr", new IrAssign("r3", IrValue.Register("cr")), new IrReturn(null))).Cr);
++        var branch = new IrFunction("branch", "entry", new[]
++        {
++            new IrBasicBlock("entry", new IrInstruction[] { new IrBranch("eq", "a", "b", "cr6") }),
++            new IrBasicBlock("a", new IrInstruction[] { new IrReturn(null) }),
++            new IrBasicBlock("b", new IrInstruction[] { new IrReturn(null) })
++        });
++        Assert.Equal(1 << 6, Uses(branch).Cr);
++    }
++
++    [Fact]
++    public void ACrCopyThatOnlyFeedsABitExtractionReadsThatField()
++    {
++        // mfcr r7; lhz r17,4(r22); rlwinm r7,r7,1,31,31: cr0[lt] as 0/1. The copy is gone after the and.
++        var extract = Uses(Function("mfcr_extract",
++            new IrAssign("r7", IrValue.Register("cr")),
++            Use("r17", "r22"),
++            new IrBinary("r7_rot_1", IrValue.Register("r7"), IrValue.Imm(1), "rotl"),
++            new IrBinary("r7", IrValue.Register("r7_rot_1"), IrValue.Imm(1), "and"),
++            new IrReturn(null)));
++        Assert.Equal(1, extract.Cr);
++        // A float helper between the copy and the extraction (Retro Rewind: mfcr r0; fadds; rlwinm r0,r0,3,31,31).
++        var withHelper = Uses(Function("mfcr_extract_helper",
++            new IrAssign("r0", IrValue.Register("cr")),
++            new IrCall("f0", "PPC_Fadds", new[] { IrValue.Register("f28"), IrValue.Register("f2") }),
++            new IrBinary("r0_rot", IrValue.Register("r0"), IrValue.Imm(3), "rotl"),
++            new IrBinary("r0", IrValue.Register("r0_rot"), IrValue.Imm(1), "and"),
++            new IrReturn(null)));
++        Assert.Equal(1, withHelper.Cr);
++        // cr6[eq] (bit 26): rotate left by 27.
++        var field6 = Uses(Function("mfcr_extract_cr6",
++            new IrAssign("r0", IrValue.Register("cr")),
++            new IrBinary("r0_rot_1", IrValue.Register("r0"), IrValue.Imm(27), "rotl"),
++            new IrBinary("r3", IrValue.Register("r0_rot_1"), IrValue.Imm(1), "and"),
++            new IrAssign("r0", IrValue.Imm(0)),
++            new IrReturn(null)));
++        Assert.Equal(1 << 6, field6.Cr);
++        // SSA spelling: the copy keeps its version name; the and defines the next version of r7.
++        var ssa = Uses(Function("mfcr_extract_ssa",
++            new IrAssign("r7_1", IrValue.Register("cr")),
++            new IrBinary("r7_rot_1", IrValue.Register("r7_1"), IrValue.Imm(1), "rotl"),
++            new IrBinary("r7_2", IrValue.Register("r7_rot_1"), IrValue.Imm(1), "and"),
++            new IrReturn(null)));
++        Assert.Equal(1, ssa.Cr);
++        // The copy still in r3 at the return reaches the caller.
++        var returned = Uses(Function("mfcr_returned",
++            new IrAssign("r3_1", IrValue.Register("cr")),
++            new IrBinary("r3_rot_1", IrValue.Register("r3_1"), IrValue.Imm(1), "rotl"),
++            new IrBinary("r4_1", IrValue.Register("r3_rot_1"), IrValue.Imm(1), "and"),
++            new IrReturn(null)));
++        Assert.Equal(byte.MaxValue, returned.Cr);
++        // mfcr at the end of one block, the extraction at the start of the block it falls into.
++        var split = new IrFunction("mfcr_split", "entry", new[]
++        {
++            new IrBasicBlock("entry", new IrInstruction[]
++            {
++                new IrAssign("r0", IrValue.Register("cr")),
++                new IrSetCrField(0, IrValue.Register("r30"), IrValue.Imm(0), false)
++            }),
++            new IrBasicBlock("next", new IrInstruction[]
++            {
++                new IrBinary("r0_rot", IrValue.Register("r0"), IrValue.Imm(2), "rotl"),
++                new IrBinary("r0", IrValue.Register("r0_rot"), IrValue.Imm(1), "and"),
++                new IrReturn(null)
++            })
++        });
++        Assert.Equal(1, Uses(split).Cr);
++        // A copy saved to the stack reads everything.
++        var saved = Uses(Function("mfcr_save",
++            new IrAssign("r12", IrValue.Register("cr")),
++            new IrStore(new IrAddress("r1", 8), IrValue.Register("r12"), 4),
++            new IrReturn(null)));
++        Assert.Equal(byte.MaxValue, saved.Cr);
++    }
++
++    [Fact]
++    public void ConstantCrLogicalReadsNothing()
++    {
++        // crxor 6,6,6 (crclr 4*cr1+eq) reads nothing; cror 6,6,2 reads cr1 and cr0.
++        var clear = Uses(Function("crclr", new IrCall("cr", "PPC_CrLogical",
++            new[] { IrValue.Imm(2), IrValue.Imm(6), IrValue.Imm(6), IrValue.Imm(6) }), new IrReturn(null)));
++        Assert.Equal(0, clear.Cr);
++        var or = Uses(Function("cror", new IrCall("cr", "PPC_CrLogical",
++            new[] { IrValue.Imm(7), IrValue.Imm(6), IrValue.Imm(6), IrValue.Imm(2) }), new IrReturn(null)));
++        Assert.Equal(0b11, or.Cr);
++    }
++
++    private static string Emit(uint address, IrFunction function) => new CxxLinearCodeGenerator().EmitWithFacts(
++        address,
++        new SsaTransformer().Convert(function),
++        new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
++        new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
++        guestAbiContracts: new Dictionary<uint, GuestAbiContract> { [Writer] = WritesR12 }).Code;
++
++    private static bool HasLine(string code, string line) =>
++        code.Split('\n').Any(text => text.Trim() == line);
++
++    [Fact]
++    public void ADirtyRegisterNoCallerReadsKeepsAnExitDependentMarker()
++    {
++        // Dead only because no caller reads r12 after this returns: translate-mod may have to put it back.
++        var code = Emit(Trimmed, Function("dead_after", Use("r12", "r12"), Call(Reader), new IrReturn(null)));
++        Assert.True(HasLine(code, "// kp-nx: ctx->gpr[12] = r12;"), code);
++        Assert.False(HasLine(code, "ctx->gpr[12] = r12;"), code);
++    }
++
++    [Fact]
++    public void ADirtyRegisterRedefinedAfterTheCallKeepsAPlainMarker()
++    {
++        var code = Emit(Untrimmed, Function("redefined_after",
++            Use("r12", "r12"), Call(Reader), new IrAssign("r12", IrValue.Imm(5)), Use("r3", "r12"), new IrReturn(null)));
++        Assert.True(HasLine(code, "// kp-nv: ctx->gpr[12] = r12;"), code);
++        Assert.DoesNotContain("kp-nx: ctx->gpr[12]", code, StringComparison.Ordinal);
++    }
++
++    [Fact]
++    public void ARegisterLiveAtTheReturnIsPublished()
++    {
++        // No caller is known not to read r12 after calling this one.
++        var code = Emit(Untrimmed, Function("live_at_exit", Use("r12", "r12"), Call(Reader), new IrReturn(null)));
++        Assert.True(HasLine(code, "ctx->gpr[12] = r12;"), code);
++        Assert.DoesNotContain("kp-nv: ctx->gpr[12]", code, StringComparison.Ordinal);
++    }
++
++    [Fact]
++    public void ARegisterReadAfterTheCallIsPublished()
++    {
++        var code = Emit(Trimmed, Function("read_after", Use("r12", "r12"), Call(Reader), Use("r3", "r12"), new IrReturn(null)));
++        Assert.True(HasLine(code, "ctx->gpr[12] = r12;"), code);
++        Assert.DoesNotContain("kp-nv: ctx->gpr[12]", code, StringComparison.Ordinal);
++    }
++
++    [Fact]
++    public void ARegisterTheCalleeDefinitelyWritesIsNotPublished()
++    {
++        var code = Emit(Trimmed, Function("overwritten", Use("r12", "r12"), Call(Writer), Use("r3", "r12"), new IrReturn(null)));
++        Assert.True(HasLine(code, "// kp-nv: ctx->gpr[12] = r12;"), code);
++        Assert.True(HasLine(code, "r12 = ctx->gpr[12];"), code);
++    }
++
++    [Fact]
++    public void CrIsSkippedOnlyWhenNoWrittenFieldIsNeeded()
++    {
++        var compare = new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false);
++        var skipped = Emit(Trimmed, Function("cr0_dead", compare, Call(Reader), new IrReturn(null)));
++        Assert.True(HasLine(skipped, "// kp-nx: ctx->cr = cr;"), skipped);
++        Assert.False(HasLine(skipped, "ctx->cr = cr;"), skipped);
++
++        var branch = new IrFunction("cr0_read_after", "entry", new[]
++        {
++            new IrBasicBlock("entry", new IrInstruction[] { compare, Call(Reader), new IrBranch("eq", "a", "b", "cr0") }),
++            new IrBasicBlock("a", new IrInstruction[] { new IrReturn(null) }),
++            new IrBasicBlock("b", new IrInstruction[] { new IrReturn(null) })
++        });
++        var kept = Emit(Trimmed, branch);
++        Assert.True(HasLine(kept, "ctx->cr = cr;"), kept);
++        Assert.DoesNotContain("kp-n", kept, StringComparison.Ordinal);
++    }
++}

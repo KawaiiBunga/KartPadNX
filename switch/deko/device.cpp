@@ -36,6 +36,7 @@ void JKRPcBeginHostAlloc();              // libnx: the end of the heap malloc gr
 extern "C" void cos_switch_flush_logs(void);  // backend_present.cpp
 extern "C" void kartpad_log_flush_sync(void);
 extern "C" void kartpad_deko_log_failure_context();
+extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
 
 #ifdef COS_DK_GPU_HUNT
 namespace kd { void gpu_hunt_flushed(); }  // backend_commands.cpp
@@ -46,6 +47,7 @@ namespace swdk {
 
 Renderer R;
 Conventions C;
+WorkStats g_work;
 
 namespace {
 
@@ -268,6 +270,26 @@ void frame_stats(uint64_t presentNs) {
           (unsigned long long)d.samplerWrites, (unsigned long long)d.samplerEvictions,
           R.width, R.height, (unsigned long long)g_windowResizes, g_debugMessages, heap_never_used_mib(),
           size_t(heap.fordblks) >> 20, size_t(heap.ordblks));
+    // g_work only grows (barrier deduplication compares its totals); report what this window added
+    static WorkStats seen;
+    const WorkStats& now_ = g_work;
+    const WorkStats w{now_.barriers - seen.barriers, now_.barriersSkipped - seen.barriersSkipped,
+                      now_.passes - seen.passes, now_.passPixels - seen.passPixels, now_.draws - seen.draws,
+                      now_.texUploads - seen.texUploads, now_.texUploadBytes - seen.texUploadBytes,
+                      now_.bufUploads - seen.bufUploads, now_.bufUploadBytes - seen.bufUploadBytes,
+                      now_.bufToTex - seen.bufToTex, now_.bufToTexBytes - seen.bufToTexBytes,
+                      now_.texToTex - seen.texToTex, now_.texToTexPixels - seen.texToTexPixels,
+                      now_.texToBuf - seen.texToBuf, now_.bufToBuf - seen.bufToBuf};
+    seen = g_work;
+    dklog("work per present: %.1f render passes (%.2f Mpixel targets), %.0f draws, %.1f barriers (%.1f left out); "
+          "%.1f texture uploads (%.0f KiB), %.1f buffer uploads (%.0f KiB), buffer->image %.1f (%.0f KiB), "
+          "image->image %.1f (%.2f Mpixel), image->buffer %.2f, buffer->buffer %.2f",
+          double(w.passes) / n, double(w.passPixels) / n / 1e6, double(w.draws) / n, double(w.barriers) / n,
+          double(w.barriersSkipped) / n, double(w.texUploads) / n, double(w.texUploadBytes) / n / 1024, double(w.bufUploads) / n,
+          double(w.bufUploadBytes) / n / 1024, double(w.bufToTex) / n, double(w.bufToTexBytes) / n / 1024,
+          double(w.texToTex) / n, double(w.texToTexPixels) / n / 1e6, double(w.texToBuf) / n,
+          double(w.bufToBuf) / n);
+    gpu_timing_report(n);
     g_submitsAtStats = g_submits.submits;
     g_times = Times{};
     g_times.start = now;
@@ -308,22 +330,41 @@ uint64_t g_frameOpenNs = 0;
 void submit_list() {
     check_queue("a submit");
     const DkCmdList list = dkCmdBufFinishList(R.cmd);
-    std::lock_guard<std::mutex> lock(fence_mutex());
-    dkQueueSubmitCommands(R.queue, list);
-    fence_submitted();
-    g_submits.submits++;
+    {
+        std::lock_guard<std::mutex> lock(fence_mutex());
+        dkQueueSubmitCommands(R.queue, list);
+        fence_submitted();
+        g_submits.submits++;
+    }
+    list_start_barrier();  // the next list's first command (a new frame rewinds and records its own)
 }
 
 }  // namespace
+
+namespace {
+std::atomic<uint64_t> g_prewaitFrame{0};  // the next frame to open, from its present until frame_open
+thread_local bool t_opens = false;        // this thread has opened frames (Aurora's frame worker)
+}  // namespace
+
+void frame_prewait() {
+    if (!t_opens) return;
+    const uint64_t frame = g_prewaitFrame.load(std::memory_order_acquire);
+    if (frame == 0) return;
+    static const bool on = !kartpad_opt || kartpad_opt("gpu_fence_prewait", 1) != 0;
+    if (on) slot_prewait(frame);
+}
 
 void frame_open() {
     if (R.frameOpen) return;
     const uint64_t frame = R.frame + 1;
     const uint64_t t0 = now_ns();
     check_queue("the frame fence");
+    g_prewaitFrame.store(0, std::memory_order_relaxed);
+    t_opens = true;
     frame_begin(frame);
     g_times.fenceNs += now_ns() - t0;
     g_frameOpenNs = now_ns();
+    gpu_timing_frame_start();
     descriptors_frame_start();
     empty_image_init();
     if (g_testPattern) pattern_init();
@@ -416,6 +457,7 @@ void frame_present(PictureFn picture, void* user, const PresentImage* acquired) 
     const uint64_t t4 = now_ns();
     R.frame = frame;
     R.frameOpen = false;
+    g_prewaitFrame.store(frame + 1, std::memory_order_release);
     g_submits.frames++;
     if (frame == 1) {
         dklog("first present: acquire %.2f ms, record %.2f ms, submit+present %.2f ms; heap never used %zu MiB",

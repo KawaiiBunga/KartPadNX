@@ -5584,8 +5584,8 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +        }
 +    }
      if (realXfb) {
-+        if (st.iv.framesReal == 0 && kartpad_boot_log_phase) {
-+            kartpad_boot_log_phase("first_real_xfb_frame_presented");
++        if (static bool logged = false; !logged && kartpad_boot_log_phase) {
++            logged = true; kartpad_boot_log_phase("first_real_xfb_frame_presented");
 +        }
          ++st.iv.framesReal;
      } else {
@@ -5635,7 +5635,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 --- a/runtime/src/settings_overlay.cpp
 +++ b/runtime/src/settings_overlay.cpp
-@@ -1,990 +1,1373 @@
+@@ -1,990 +1,1400 @@
 -#include "settings_overlay.h"
 -#include "wup028_adapter.h"
 -#include "audio_backend.h"
@@ -7020,6 +7020,20 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +    return names.empty() ? std::string("no buttons") : names;
 +}
 +
++// The sideways Wii Remote's buttons (WPAD_BUTTON_*) a motion-controls player sends.
++std::string RemoteButtonNames(uint32_t buttons) {
++    static constexpr std::pair<uint32_t, const char*> kNames[] = {
++        {0x0100, "2"}, {0x0200, "1"}, {0x0400, "B"}, {0x0800, "A"}, {0x0010, "+"}, {0x1000, "-"},
++        {0x0008, "Pad Up"}, {0x0004, "Pad Down"}, {0x0001, "Pad Left"}, {0x0002, "Pad Right"}};
++    std::string names;
++    for (const auto& [bit, name] : kNames) {
++        if ((buttons & bit) != 0) {
++            names += names.empty() ? name : std::string("  ") + name;
++        }
++    }
++    return names.empty() ? std::string("no buttons") : names;
++}
++
 +// Switch controllers reach the game as Classic Controllers, and this menu has no GameCube port page
 +// there. A port an earlier build assigned to one of them through SDL would send the same presses a
 +// second time, outside the mapping shown here: release it.
@@ -7118,13 +7132,26 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +            KartPadInputSetSteeringStick(player, style, 1);
 +        }
 +    } else {
-+        ImGui::TextDisabled("Steers with the Joy-Con's stick, turned with the Joy-Con.");
++        bool motion = KartPadInputGetMotion(player) != 0;
++        if (ImGui::Checkbox("Motion controls (as a sideways Wii Remote)", &motion)) {
++            KartPadInputSetMotion(player, motion ? 1 : 0);
++        }
++        if (motion) {
++            ImGui::TextWrapped("Tilt to steer, shake for tricks and wheelies. Each button sends the Wii Remote button "
++                               "with the same use: A sends 2, B 1, R B, L and the stick the +Control Pad (items), "
++                               "X and ZR A, the D-pad a shake.");
++        } else {
++            ImGui::TextDisabled("Steers with the Joy-Con's stick, turned with the Joy-Con.");
++        }
 +    }
 +
 +    // The game's own read of this player (as it is with the menu closed), so what is shown here is
 +    // what the game gets.
 +    KartPadMobileClassicInputSnapshot snapshot{};
-+    if (KartPadMobileReadClassicInputForPlayer(player, &snapshot)) {
++    if (KartPadMobileReadClassicInputForPlayer(player, &snapshot) && snapshot.remote != 0) {
++        ImGui::Text("Game receives: Wii Remote %s, acc %+.2f %+.2f %+.2f g", RemoteButtonNames(snapshot.buttons).c_str(),
++                    snapshot.acc[0], snapshot.acc[1], snapshot.acc[2]);
++    } else if (snapshot.connected != 0) {
 +        ImGui::Text("Game receives: %s, stick %+.2f %+.2f", ClassicButtonNames(snapshot.buttons).c_str(),
 +                    snapshot.leftStickX, snapshot.leftStickY);
 +    } else {

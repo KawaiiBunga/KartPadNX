@@ -222,6 +222,17 @@ void memory_init() {
     add_chunk(kImageChunkSize);  // the first image heap chunk now: its size shows in the set-up cost
 }
 
+void slot_prewait(uint64_t frame) {
+    Slot& s = g_slots[frame % kFrames];
+    {
+        std::lock_guard<std::mutex> lock(g_fenceMutex);
+        // only the fence of the frame that used the slot last; frame_begin(frame) may have taken it already
+        if (!s.fenced || s.frame + kFrames != frame || dkFenceWait(&s.fence, 0) == DkResult_Success) return;
+    }
+    // outside the lock as in frame_begin, which repeats the wait (with its error handling) once this returns
+    dkFenceWait(&s.fence, 2'000'000'000ll);
+}
+
 void frame_begin(uint64_t frame) {
     g_slot = uint32_t(frame % kFrames);
     Slot& s = g_slots[g_slot];
@@ -285,6 +296,7 @@ void frame_begin(uint64_t frame) {
     // to the previous frame: feed this slot's first chunk explicitly (as deko_examples' CCmdMemRing)
     dkCmdBufClear(R.cmd);
     dkCmdBufAddMemory(R.cmd, g_cmdMem, g_slot * kCmdSliceSize, kCmdChunk);
+    list_start_barrier();
     s.cmdUsed = kCmdChunk;
     s.cmdOverflowUsed = 0;
     g_cmdFedThisFrame = kCmdChunk;

@@ -11,6 +11,7 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#include <iterator>
 #include <cassert>
 
 using namespace mkw;
@@ -163,6 +164,32 @@ int main() {
         return 1;
     }
     std::cout << "Test I Passed (List() correctly reports unpacked=true)\n";
+
+    // Test K: a launcher update leaves a launcher that bundles nothing; the unpacked game stays playable.
+    std::cout << "Test K: Unpacked game without a bundled payload\n";
+    std::string manifest_text;
+    {
+        std::ifstream in("test_romfs/payload/payloads.json");
+        manifest_text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    remove("test_romfs/payload/payloads.json");
+    bool sd_only = false;
+    for (const auto& info : Payloads().List())
+        sd_only |= info.variant == Variant::Vanilla && !info.bundled && info.unpacked && info.buildStamp == "test";
+    if (!sd_only || !Payloads().StartUnpack(Variant::Vanilla) || Payloads().Poll().state != JobStatus::State::Succeeded) {
+        std::cout << "Test K Failed: the unpacked game is not listed or not startable\n";
+        return 1;
+    }
+    struct stat kept;
+    if (!Payloads().RemoveUnpacked() || stat("sdmc:/switch/mkw-launcher/.games/vanilla.nro", &kept) != 0) {
+        std::cout << "Test K Failed: Free up space removed a game that cannot be unpacked again\n";
+        return 1;
+    }
+    {
+        std::ofstream out("test_romfs/payload/payloads.json");
+        out << manifest_text;
+    }
+    std::cout << "Test K Passed\n";
 
     // Test J: Cache invalidation on file tampering
     std::cout << "Test J: Cache invalidation on file size tamper\n";

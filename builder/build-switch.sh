@@ -203,6 +203,12 @@ stage_translate() {
   # conditional linked branches from 583e702/ed6fea0). See switch/patches/README.md.
   patch --batch -l -p1 -d "$stg" < "$repo/switch/patches/translator-upstream.patch"
 
+  # KartPad's own translator changes, on top of the upstream ones (return write-back trimming,
+  # nonvolatile and volatile publish elision, 8-input state-free calls, ps_mr as a pure helper). Translate with
+  # KARTPAD_RETURN_TRIM=0, KARTPAD_NV_FLUSH_ELISION=0, KARTPAD_VOLATILE_FLUSH_ELISION=0,
+  # KARTPAD_STATE_FREE_INPUTS=4 and KARTPAD_ADDRESS_TAKEN=0 to reproduce the output without them.
+  patch --batch -l -p1 -d "$stg" < "$repo/switch/patches/translator-kartpad.patch"
+
   # Keep the graphics port reproducible after restaging upstream. These are
   # applied to Aurora, never to generated disc-derived code.
   for p in aurora-switch-dawn-api aurora-switch-surface aurora-switch-window; do

@@ -10,6 +10,19 @@
 #include <unordered_map>
 
 std::recursive_mutex &kartpad_deko_object_mutex();
+extern "C" int kartpad_opt(const char *key, int fallback) __attribute__((weak));
+
+namespace {
+// perf.cfg gpu_addref_nolock (default 1): texture, view and sampler AddRef skip the object mutex. The caller
+// owns a reference, so nothing can destroy the object meanwhile, and Dawn's count and the shadow's are both
+// atomic. The render worker holds that mutex while frame_begin waits for the GPU, and the GX worker's AddRefs
+// (GXCopyTex) waited behind it: 37% of the GX worker's race samples (Eden profile, base-g3).
+std::unique_lock<std::recursive_mutex> addref_lock() {
+    static const bool locked = kartpad_opt && kartpad_opt("gpu_addref_nolock", 1) == 0;
+    return locked ? std::unique_lock<std::recursive_mutex>(kartpad_deko_object_mutex())
+                  : std::unique_lock<std::recursive_mutex>();
+}
+}  // namespace
 
 extern "C" {
 void kartpad_deko_group_create(WGPUBindGroup, const WGPUBindGroupDescriptor*);
@@ -388,7 +401,7 @@ WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescrip
 }
 
 void __wrap_wgpuTextureAddRef(WGPUTexture texture) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
+    auto apiLock = addref_lock();
     if (Tex* t = find(g_textures, texture)) t->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuTextureAddRef(texture);
 }
@@ -449,7 +462,7 @@ WGPUTextureView __wrap_wgpuTextureCreateView(WGPUTexture texture, WGPUTextureVie
 }
 
 void __wrap_wgpuTextureViewAddRef(WGPUTextureView view) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
+    auto apiLock = addref_lock();
     if (View* v = find(g_views, view)) v->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuTextureViewAddRef(view);
 }
@@ -500,7 +513,7 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
 }
 
 void __wrap_wgpuSamplerAddRef(WGPUSampler sampler) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
+    auto apiLock = addref_lock();
     if (Samp* s = find(g_samplers, sampler)) s->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuSamplerAddRef(sampler);
 }

@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <utime.h>
 #include <cstdio>
+#include <cstring>
+#include <algorithm>
+#include <chrono>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -31,6 +34,8 @@ extern unsigned char mock_key[32];
 #endif
 
 namespace mkw {
+
+constexpr const char* kReleasesApi = "https://api.github.com/repos/KawaiiBunga/KartPadNX/releases?per_page=5";
 
 class UpdateServiceImpl : public UpdateService {
 private:
@@ -70,8 +75,8 @@ private:
         return 0;
     }
 
-    // Lower-case hex SHA-256 of a file, or "" if it cannot be read.
-    static std::string FileSha256(const std::string& path, uint64_t* sizeOut) {
+    // Lower-case hex SHA-256 of a file (of its first `limit` bytes when limit != 0), or "" if it cannot be read.
+    static std::string FileSha256(const std::string& path, uint64_t* sizeOut, uint64_t limit = 0) {
         FILE* fp = fopen(path.c_str(), "rb");
         if (!fp) return {};
         Sha256Context ctx;
@@ -79,9 +84,10 @@ private:
         std::vector<char> buffer(1 << 20);
         size_t n;
         uint64_t total = 0;
-        while ((n = fread(buffer.data(), 1, buffer.size(), fp)) > 0) {
+        while ((n = fread(buffer.data(), 1, limit ? std::min<uint64_t>(buffer.size(), limit - total) : buffer.size(), fp)) > 0) {
             sha256ContextUpdate(&ctx, buffer.data(), n);
             total += n;
+            if (limit && total == limit) break;
         }
         const bool ok = ferror(fp) == 0;
         fclose(fp);
@@ -92,6 +98,27 @@ private:
         for (int i = 0; i < SHA256_HASH_SIZE; i++) snprintf(hex + i * 2, 3, "%02x", hash[i]);
         if (sizeOut) *sizeOut = total;
         return hex;
+    }
+
+    // SHA-256 of an NRO without its assets (icon, NACP, RomFS): the launcher code alone. A launcher the PC
+    // builder packed games into has the release's code with a different RomFS, so it compares equal here.
+    // "" when the file is not an NRO.
+    static std::string NroCodeSha256(const std::string& path) {
+        FILE* fp = fopen(path.c_str(), "rb");
+        if (!fp) return {};
+        unsigned char head[0x1C];
+        const bool ok = fread(head, 1, sizeof head, fp) == sizeof head;
+        fclose(fp);
+        if (!ok || std::memcmp(head + 0x10, "NRO0", 4) != 0) return {};
+        const uint32_t size = head[0x18] | (head[0x19] << 8) | (head[0x1A] << 16) | (uint32_t(head[0x1B]) << 24);
+        uint64_t read = 0;
+        std::string hex = FileSha256(path, &read, size);
+        return read == size ? hex : std::string();
+    }
+
+    static std::string Text(const json& j, const char* key) {
+        const auto it = j.find(key);
+        return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
     }
 
     void CheckWorker(bool force) {
@@ -123,9 +150,6 @@ private:
             return;
         }
 
-        std::string manifest_url = "https://github.com/KawaiiBunga/Kartpad-NX/releases/latest/download/manifest.json";
-        std::string sig_url = "https://github.com/KawaiiBunga/Kartpad-NX/releases/latest/download/manifest.json.sig";
-        
         auto fetch_url = [&](const std::string& url, std::string& out_str) -> CURLcode {
             out_str.clear();
             curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -136,10 +160,51 @@ private:
             return curl_easy_perform(curl);
         };
 
-        std::string response_string;
-        CURLcode res = fetch_url(manifest_url, response_string);
-
+        // The newest release (pre-releases count, as for the web builder; /releases/latest skips them). Only
+        // that one is considered, so a release published without update files never offers an older launcher.
+        std::string releases;
+        CURLcode res = fetch_url(kReleasesApi, releases);
         long http_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        if (res != CURLE_OK || http_code != 200) {
+            curl_easy_cleanup(curl);
+            SetStatus(JobStatus::State::Failed, -1.0f, "Error", "Could not reach GitHub");
+            return;
+        }
+        std::string manifest_url, sig_url, tag;
+        {
+            const json list = json::parse(releases, nullptr, false);
+            if (list.is_array()) {
+                for (const auto& rel : list) {
+                    if (!rel.is_object() || (rel.contains("draft") && rel["draft"] != false)) continue;
+                    tag = Text(rel, "tag_name");
+                    if (rel.contains("assets") && rel["assets"].is_array()) {
+                        for (const auto& a : rel["assets"]) {
+                            if (!a.is_object()) continue;
+                            if (Text(a, "name") == "manifest.json") manifest_url = Text(a, "browser_download_url");
+                            if (Text(a, "name") == "manifest.json.sig") sig_url = Text(a, "browser_download_url");
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (manifest_url.empty() || sig_url.empty()) {
+            curl_easy_cleanup(curl);
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_latest = UpdateInfo{};
+            }
+            utime(kUpdateDir, NULL);
+            SetStatus(JobStatus::State::Succeeded, 1.0f, "Done",
+                      tag.empty() ? "No release found." : "MKW Launcher is up to date (" + tag + " has no launcher update).");
+            return;
+        }
+
+        std::string response_string;
+        res = fetch_url(manifest_url, response_string);
+
+        http_code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
         if (res != CURLE_OK || http_code != 200) {
@@ -190,7 +255,7 @@ private:
 #endif
 
         UpdateInfo latest;
-        std::string url, sha;
+        std::string url, sha, code_sha;
         try {
             json j = json::parse(response_string);
             if (j["schema"] != 1) throw std::runtime_error("Unsupported manifest schema");
@@ -204,6 +269,7 @@ private:
             latest.downloadSize = (*launcher)["size"].get<uint64_t>();
             url = (*launcher)["url"].get<std::string>();
             sha = (*launcher)["sha256"].get<std::string>();
+            code_sha = Text(*launcher, "code_sha256");
         } catch (const std::exception& e) {
             curl_easy_cleanup(curl);
             SetStatus(JobStatus::State::Failed, -1.0f, "Error", e.what());
@@ -212,9 +278,11 @@ private:
 
         curl_easy_cleanup(curl);
 
-        // The version string never changes, so "newer" means "different bytes from what is installed".
+        // The version string never changes, so "newer" means "different code from what is installed" (the
+        // code without the RomFS, where the PC builder packs the games; the whole file for older manifests).
         SetStatus(JobStatus::State::Running, -1.0f, "Comparing with the installed launcher...");
-        latest.available = FileSha256(LauncherSelfPath(), nullptr) != sha;
+        latest.available = code_sha.empty() ? FileSha256(LauncherSelfPath(), nullptr) != sha
+                                            : NroCodeSha256(LauncherSelfPath()) != code_sha;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_latest = latest;
@@ -244,6 +312,25 @@ private:
             url = m_latest_url;
             expected_sha256 = m_latest_sha256;
             expected_size = m_latest.downloadSize;
+        }
+
+        // The release launcher carries no games. Unpack the ones this launcher bundles first: they stay
+        // playable from kGamesDir after the swap, until the next PC build brings new ones.
+        for (const PayloadInfo& game : Payloads().List()) {
+            if (!game.bundled || game.unpacked) continue;
+            SetStatus(JobStatus::State::Running, -1.0f, std::string("Keeping ") + VariantDisplayName(game.variant) + "...");
+            if (!Payloads().StartUnpack(game.variant)) {
+                SetStatus(JobStatus::State::Failed, -1.0f, "Error", "Could not keep your games; nothing was changed");
+                return;
+            }
+            JobStatus unpack;
+            while ((unpack = Payloads().Poll()).state == JobStatus::State::Running)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (unpack.state != JobStatus::State::Succeeded) {
+                SetStatus(JobStatus::State::Failed, -1.0f, "Error",
+                          "Could not keep your games (" + unpack.message + "); nothing was changed");
+                return;
+            }
         }
 
         std::string part_path = std::string(kUpdateDir) + "/mkw-launcher.nro.part";

@@ -220,30 +220,42 @@ def sync_runtime_patches(old_dir, stg):
         print(f'runtime patch changed since the staged runtime: {rel}')
 
 
+TRANSLATOR_PATCHES = ('translator-upstream.patch', 'translator-kartpad.patch')
+
+
 def apply_translator_patch(stg):
-    """switch/patches/translator-upstream.patch (the Wiicompiled translator changes ported from
-    upstream) on the staged translator. A staged tree that already has it is left alone; otherwise
-    it is applied and Translator.Cli rebuilt, which needs the .NET 8 SDK (KPNX_DOTNET_SDK = its
-    dotnet.exe, else dotnet on PATH)."""
-    text = (REPO / 'switch/patches/translator-upstream.patch').read_text(encoding='utf-8').replace('\r\n', '\n')
+    """The translator patches of switch/patches on the staged translator, in order: the changes
+    ported from upstream Wiicompiled, then KartPad's own. Per file, the patches a staged tree
+    already has are left alone (the last one that undoes cleanly, and those before it) and the
+    rest applied; then Translator.Cli is rebuilt, which needs the .NET 8 SDK (KPNX_DOTNET_SDK =
+    its dotnet.exe, else dotnet on PATH)."""
+    chains = {}
+    for name in TRANSLATOR_PATCHES:
+        text = (REPO / 'switch/patches' / name).read_text(encoding='utf-8').replace('\r\n', '\n')
+        for part in re.split(r'^(?=diff --git )', text, flags=re.M):
+            m = re.match(r'diff --git a/(\S+) b/', part)
+            if m:
+                chains.setdefault(m.group(1), []).append(part)
     changed = False
-    for part in re.split(r'^(?=diff --git )', text, flags=re.M):
-        m = re.match(r'diff --git a/(\S+) b/', part)
-        if not m:
-            continue
-        rel = m.group(1)
+    for rel, chain in chains.items():
         f = stg / rel
         raw = f.read_bytes().decode('utf-8') if f.is_file() else ''
         crlf = '\r\n' in raw
         lines = raw.replace('\r\n', '\n').split('\n')
         if lines[-1] == '':
             lines.pop()
-        try:
-            apply_section(list(lines), rel, part, reverse=True)
-            continue  # already applied
-        except SystemExit:
-            pass
-        lines = apply_section(lines, rel, part)
+        applied = 0
+        for count in range(len(chain), 0, -1):
+            try:
+                apply_section(list(lines), rel, chain[count - 1], reverse=True)
+                applied = count
+                break
+            except SystemExit:
+                pass
+        if applied == len(chain):
+            continue
+        for part in chain[applied:]:
+            lines = apply_section(lines, rel, part)
         f.parent.mkdir(parents=True, exist_ok=True)
         out = '\n'.join(lines) + '\n'
         f.write_bytes((out.replace('\n', '\r\n') if crlf else out).encode('utf-8'))

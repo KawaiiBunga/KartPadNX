@@ -69,6 +69,9 @@ private:
         }
 
         m_manifest.clear();
+        // Remember this state even when the file is missing or bad, so its later (re)appearance is noticed.
+        m_manifestLoaded = true;
+        m_manifestMtime = current_mtime;
         try {
             std::ifstream ifs(manifest_path);
             if (!ifs.is_open()) return;
@@ -149,6 +152,33 @@ private:
             }
         }
         return false;
+    }
+
+    // A game unpacked earlier whose payload this launcher does not bundle (a launcher update replaced the
+    // one that did): playable while its file is the one state.json recorded.
+    bool SdOnlyGameLocked(Variant v, PayloadInfo* out) {
+        for (const auto& meta : m_manifest)
+            if (meta.variant == v) return false;
+        EnsureStateLoadedLocked();
+        const std::string id = VariantId(v);
+        if (!m_cachedState.contains(id) || !m_cachedState[id].is_object()) return false;
+        const json& s = m_cachedState[id];
+        if (!s.contains("mtime") || !s["mtime"].is_number_integer()) return false;
+        struct stat st;
+        const std::string path = std::string(kGamesDir) + "/" + id + ".nro";
+        // raw_size is missing in entries older launchers wrote; the recorded mtime still pins the file.
+        if (stat(path.c_str(), &st) != 0 || (int64_t)st.st_mtime != s["mtime"].get<int64_t>() ||
+            (s.contains("raw_size") && s["raw_size"].is_number_unsigned() &&
+             (uint64_t)st.st_size != s["raw_size"].get<uint64_t>()))
+            return false;
+        if (out) {
+            out->variant = v;
+            out->bundled = false;
+            out->unpacked = true;
+            out->rawSize = (uint64_t)st.st_size;
+            out->buildStamp = s.contains("build_stamp") && s["build_stamp"].is_string() ? s["build_stamp"].get<std::string>() : "";
+        }
+        return true;
     }
 
     void UnpackWorker(Variant v) {
@@ -317,7 +347,9 @@ private:
                 m_cachedState["schema"] = 1;
                 m_cachedState[meta.variantId] = {
                     {"sha256", meta.expectedSha256},
-                    {"mtime", st.st_mtime}
+                    {"mtime", st.st_mtime},
+                    {"raw_size", meta.rawSize},
+                    {"build_stamp", meta.buildStamp}
                 };
 
                 std::string state_path = std::string(kGamesDir) + "/state.json";
@@ -385,6 +417,10 @@ public:
 
             result.push_back(info);
         }
+        for (Variant v : {Variant::Vanilla, Variant::RetroRewind}) {
+            PayloadInfo info;
+            if (SdOnlyGameLocked(v, &info)) result.push_back(info);
+        }
 
         return result;
     }
@@ -415,6 +451,13 @@ public:
                     break;
                 }
             }
+            if (SdOnlyGameLocked(v, nullptr)) {
+                m_status.state = JobStatus::State::Succeeded;
+                m_status.fraction = 1.0f;
+                m_status.stage = "Ready";
+                m_status.message = "";
+                return true;
+            }
         }
 
         m_status.state = JobStatus::State::Running;
@@ -440,9 +483,18 @@ public:
     }
 
     bool RemoveUnpacked() override {
-        std::error_code ec;
-        std::filesystem::remove_all(kGamesDir, ec);
-        return !ec;
+        // Only what can be unpacked again: a game this launcher does not bundle would be gone for good.
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        EnsureManifestLoadedLocked();
+        bool ok = true;
+        for (const auto& meta : m_manifest) {
+            for (const char* suffix : {".nro", ".nro.part"}) {
+                std::error_code ec;
+                std::filesystem::remove(std::string(kGamesDir) + "/" + meta.variantId + suffix, ec);
+                ok &= !ec;
+            }
+        }
+        return ok;
     }
 
     bool LaunchGame(Variant v, const std::string& profileId, std::string* errorOut) override {

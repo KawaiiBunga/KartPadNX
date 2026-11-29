@@ -12,7 +12,7 @@ comments) and is read once at startup. Without the file every key has its defaul
   placement, kept for A/B runs. Placement keys are documented at the top of
   `switch/src/perf_switch.cpp`.
 
-77 keys.
+84 keys.
 
 | Key | Kind | Default | Read in |
 |---|---|---|---|
@@ -46,8 +46,15 @@ comments) and is read once at startup. Without the file every key has its defaul
 | `dump_memmap` | opt | `0` | `switch/src/main_switch.cpp:489` |
 | `dvd_handle_cache` | opt | `1` | `build/wiicompiled-fpscr/runtime/include/hle/dvd_contract.h:365` |
 | `dvd_readahead` | opt | `1` | `build/wiicompiled-fpscr/runtime/include/hle/dvd_contract.h:428` |
+| `efb_async_readback` | opt | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gfx/efb_ram_copy.cpp:220` |
 | `flat_align` | opt | `1` | `switch/src/runtime/guest_flat_memory_switch.cpp:162` |
 | `flat_tlb_probe` | opt | `0` | `switch/src/runtime/guest_flat_memory_switch.cpp:249` |
+| `gpu_addref_nolock` | opt | `1` | `switch/deko/aurora/dk_objects.cpp:21` |
+| `gpu_barrier_dedupe` | opt | `1` | `switch/deko/backend_commands.cpp:420` |
+| `gpu_fence_prewait` | opt | `1` | `switch/deko/device.cpp:353` |
+| `gpu_upload_defer` | opt | `1` | `switch/deko/backend_commands.cpp:1153` |
+| `gpu_l2_trim` | opt | `1` | `switch/deko/backend_commands.cpp:421`, `switch/deko/backend_commands.cpp:453` |
+| `gpu_timing` | opt | `0` | `switch/deko/backend_commands.cpp:486` |
 | `guest_mask` | setting | `0x2` | `switch/src/perf_switch.cpp:192` |
 | `gx_diag` | opt | `0` | `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_copy.cpp:169`, `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_dl.cpp:245`, `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_pixel.cpp:85` … |
 | `gx_hle_drawdone_wait` | opt | `1` | `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_stubs.cpp:65` |

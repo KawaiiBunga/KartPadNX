@@ -11,6 +11,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
   // for the lock all that time (dk.h PresentImage).
   swdk::PresentImage image;
   const bool acquired = swdk::present_acquire(&image);
+  swdk::frame_prewait();
   kd::Lock l(kd::mutex);
   static bool firstGameSnapshot = true;
   if (firstGameSnapshot) {
@@ -57,6 +58,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         dkCmdBufBindVtxBufferState(swdk::R.cmd, nullptr, 0);
         dkCmdBufBindShaders(swdk::R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, sh, 2);
         dkCmdBufBindTextures(swdk::R.cmd, DkStage_Fragment, 0, &handle, 1);
+        ++swdk::g_work.draws;
         dkCmdBufDraw(swdk::R.cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
         swdk::image_slot_free(slot);
         checkpoint.finish(true);
@@ -102,6 +104,7 @@ void kartpad_deko_depth_snapshot(WGPUCommandEncoder encoder, WGPUTextureView vie
     auto *v = kd::find_view(hold.Get());
     DkCopyBuf dst{slot->data.gpu, params.srcWidth * 4, bytes};
     DkImageRect rect{0, 0, 0, params.srcWidth, params.srcHeight, 1};
+    ++swdk::g_work.texToBuf;  // work: the next barrier must not be deduplicated away
     dkCmdBufCopyImageToBuffer(swdk::R.cmd, &v->view, &rect, &dst, 0);
     kd::barrier();
     dkCmdBufSignalFence(swdk::R.cmd, &slot->fence, true);

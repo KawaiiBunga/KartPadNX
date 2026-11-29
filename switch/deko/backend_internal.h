@@ -81,10 +81,13 @@ struct GpuCheckpoint {
 // Frame helpers: a full barrier, open the frame if needed, drain the queue (CPU readback).
 // (with the command ring's flow control: backend_commands.cpp)
 void barrier(uint32_t extraInvalidations = 0);
+// Records the texture uploads QueueWriteTexture deferred while no frame was open (backend_commands.cpp).
+void flush_deferred_uploads();
 inline void open() {
   if (!R.frameOpen) {
     frame_open();
     objects_frame_start();
+    flush_deferred_uploads();
   }
 }
 inline void idle() {
@@ -120,6 +123,14 @@ struct Allocation {
 };
 std::shared_ptr<Allocation> allocation(uint32_t bytes, const char *label);
 std::shared_ptr<Allocation> upload_allocation(uint32_t bytes);
+struct DeferredUpload {
+  wgpu::Texture texture;                 // held until recorded
+  std::shared_ptr<Allocation> staging;   // pixels already copied; pending until recorded
+  uint32_t mip = 0;
+  DkCopyBuf source{};
+  DkImageRect rect{};
+};
+extern std::vector<DeferredUpload> deferredUploads;  // under mutex
 void retire_uploads();
 struct Buffer {
   Block mem; // alias of active->mem; stable GPU buffers do not rotate

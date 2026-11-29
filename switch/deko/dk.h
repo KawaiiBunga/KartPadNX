@@ -70,6 +70,7 @@ struct Block {
 
 void memory_init();
 void frame_begin(uint64_t frame);   // waits for the slot's fence, resets its stream and command memory
+void slot_prewait(uint64_t frame);  // waits for that frame's slot fence without touching the slot (frame_prewait)
 void frame_end();                   // the fence after this frame's commands (recorded into the command buffer)
 bool frame_done(uint64_t frame);    // the GPU has finished that frame's commands (no wait; render worker)
 // held while the queue writes the fences (every submit) and while they are polled
@@ -165,6 +166,11 @@ extern Conventions C;
 // binds the descriptor sets; submit sends what is recorded so far (the frame
 // goes on in the same slot); frame_present ends it.
 void frame_open();
+// Before the renderer lock, at the entry points that open a frame: on a thread that has opened frames, while
+// the next frame is not open, waits for its slot's fence (perf.cfg gpu_fence_prewait, default 1), so
+// frame_open does not hold the lock, and every other thread's renderer call with it, through the GPU wait
+// (the GX worker's GXCopyTex calls waited there: 37-40% of its race samples in Eden).
+void frame_prewait();
 void submit(const char* why);
 // A CPU wait/poll must not depend on a future presentation flushing the queue.
 void submit_readback(const char* why);
@@ -192,6 +198,26 @@ struct SubmitStats {
     uint64_t submits = 0, frames = 0;
 };
 SubmitStats submit_stats();
+
+// GPU work recorded, summed between two 30 s statistics lines (frame_stats prints it per present).
+// The same game scene records the same counts on hardware and in an emulator.
+struct WorkStats {
+    uint64_t barriers = 0, barriersSkipped = 0, passes = 0, passPixels = 0, draws = 0;
+    uint64_t texUploads = 0, texUploadBytes = 0, bufUploads = 0, bufUploadBytes = 0;
+    uint64_t bufToTex = 0, bufToTexBytes = 0, texToTex = 0, texToTexPixels = 0, texToBuf = 0, bufToBuf = 0;
+};
+extern WorkStats g_work;
+
+// The first command of every command list (after a submit, and after the frame's command memory is
+// rewound): a full barrier that invalidates the GPU's L2. Upload, vertex and uniform memory is CPU-uncached
+// and GPU-cached, so what the CPU wrote reaches the GPU only past an L2 invalidation; a list runs only after
+// all of its CPU writes, so this one covers every write its commands read. perf.cfg gpu_l2_trim 0 puts the
+// L2 invalidation back into every renderer barrier (backend_commands.cpp) instead.
+void list_start_barrier();
+// perf.cfg gpu_timing 1 (off by default): GPU timestamps around every render pass, read back once the frame
+// has finished. frame_open calls gpu_timing_frame_start; frame_stats logs gpu_timing_report.
+void gpu_timing_frame_start();
+void gpu_timing_report(double presents);
 
 // ---- the renderer's own shaders, embedded DKSH compiled by uam at build time (shaders/*.glsl)
 enum ShaderId { kTextVs, kTextFs, kShaderCount };

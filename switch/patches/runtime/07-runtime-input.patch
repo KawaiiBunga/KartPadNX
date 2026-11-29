@@ -22,7 +22,78 @@ diff --git a/runtime/src/hle/input/kpad.cpp b/runtime/src/hle/input/kpad.cpp
  // RVL SDK layouts, expressed as guest-byte offsets.  A Switch pad is presented
  // as a Classic Controller so Mario Kart uses its native KPAD control path.
  constexpr uint32_t kKpadStatusSize = 0x84;
-@@ -43,7 +46,15 @@
+@@ -29,10 +32,68 @@
+ constexpr uint8_t kClassicDevice = 2;       // WPAD_DEV_CLASSIC
+ constexpr uint8_t kClassicAccDpdFormat = 8; // WPAD_FMT_CLASSIC_ACC_DPD
+ constexpr int8_t kNoError = 0;
+-
+-struct ChannelState { uint32_t previousButtons = 0; };
++// Motion controls: a sideways Wii Remote with its accelerometer (no pointer, no extension).
++constexpr uint32_t kAcc = 0x0C, kAccValue = 0x18, kAccSpeed = 0x1C, kAccVertical = 0x54;
++constexpr uint32_t kUnifiedAcc = 0x02, kUnifiedDpdObjects = 0x08;
++constexpr uint8_t kCoreDevice = 0;          // WPAD_DEV_CORE
++constexpr uint8_t kCoreAccDpdFormat = 2;    // WPAD_FMT_CORE_ACC_DPD
++
++struct ChannelState {
++    uint32_t previousButtons = 0;
++    float previousAcc[3] = {0.0f, -1.0f, 0.0f};
++    float accVertical[2] = {1.0f, 0.0f}; // KPADStatus.acc_vertical, level
++};
+ std::array<ChannelState, 4> g_channels{};
+ 
++float Length(const float* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
++
++// KPAD's calc_acc_vertical, as spm-nx ported it: the remote's attitude in the vertical plane,
++// (|acc.xy|, -acc.z) / |acc|, eased toward each report (about three per 60 Hz read) with weight
++// 0.05 * w^2, w = |acc| folded around 1 g; swings of 2 g or more are ignored. Unit length.
++void UpdateAccVertical(ChannelState& state, const float* acc) {
++    const float xy = std::sqrt(acc[0] * acc[0] + acc[1] * acc[1]);
++    const float length = Length(acc);
++    if (length == 0.0f || length >= 2.0f) return;
++    const float weight = length > 1.0f ? 2.0f - length : length;
++    const float k = weight * weight * 0.05f;
++    for (int report = 0; report < 3; ++report) {
++        const float x = state.accVertical[0] + k * (xy / length - state.accVertical[0]);
++        const float y = state.accVertical[1] + k * (-acc[2] / length - state.accVertical[1]);
++        const float norm = std::sqrt(x * x + y * y);
++        if (norm == 0.0f) return;
++        state.accVertical[0] = x / norm;
++        state.accVertical[1] = y / norm;
++    }
++}
++
++// KPADStatus of the sideways Wii Remote; the extension fields stay zero.
++int32_t WriteRemoteStatus(ChannelState& state, uint32_t address, const KartPadMobileClassicInputSnapshot& input) {
++    const uint32_t held = input.buttons;
++    Memory::Write32(address + kHold, held);
++    Memory::Write32(address + kTrig, held & ~state.previousButtons);
++    Memory::Write32(address + kRelease, state.previousButtons & ~held);
++    state.previousButtons = held;
++    const float* acc = input.acc;
++    const float delta[3] = {acc[0] - state.previousAcc[0], acc[1] - state.previousAcc[1], acc[2] - state.previousAcc[2]};
++    for (int i = 0; i < 3; ++i) {
++        Memory::WriteFloat32(address + kAcc + 4 * i, acc[i]);
++        state.previousAcc[i] = acc[i];
++    }
++    Memory::WriteFloat32(address + kAccValue, Length(acc));
++    Memory::WriteFloat32(address + kAccSpeed, Length(delta));
++    UpdateAccVertical(state, acc);
++    Memory::WriteFloat32(address + kAccVertical, state.accVertical[0]);
++    Memory::WriteFloat32(address + kAccVertical + 4, state.accVertical[1]);
++    Memory::Write8(address + kDevType, kCoreDevice);
++    Memory::Write8(address + kWpadErr, kNoError);
++    Memory::Write8(address + kDpdValid, 0);
++    Memory::Write8(address + kDataFormat, kCoreAccDpdFormat);
++    return 1;
++}
++
++// One KPADStatus.acc axis as WPADStatus's raw 10-bit value (0x200 at 0 g, about 100 per g).
++uint16_t RawAcc(float g) { return static_cast<uint16_t>(std::clamp(512.0f + g * 100.0f, 0.0f, 1023.0f)); }
++
+ int16_t RawStick(float value) {
+     const float clamped = std::clamp(value, -1.0f, 1.0f);
+     return static_cast<int16_t>(std::lround(clamped * 511.0f));
+@@ -43,7 +104,18 @@
  }
  
  bool ReadInput(uint32_t channel, KartPadMobileClassicInputSnapshot& input) {
@@ -34,12 +105,44 @@ diff --git a/runtime/src/hle/input/kpad.cpp b/runtime/src/hle/input/kpad.cpp
 +        input.buttons = 0;
 +        input.leftStickX = 0.0f;
 +        input.leftStickY = 0.0f;
++        input.acc[0] = 0.0f;
++        input.acc[1] = -1.0f;
++        input.acc[2] = 0.0f;
 +    }
 +    return true;
  }
  
  int32_t WriteKpadStatus(uint32_t channel, uint32_t address, const KartPadMobileClassicInputSnapshot* input) {
-@@ -91,10 +102,10 @@
+@@ -55,6 +127,7 @@
+         Memory::Write8(address + kWpadErr, static_cast<uint8_t>(-1));
+         return 0;
+     }
++    if (input->remote != 0) return WriteRemoteStatus(state, address, *input);
+     const uint32_t held = input->buttons;
+     Memory::Write32(address + kHold, 0); // Remote buttons; the Switch supplies the extension only.
+     Memory::Write32(address + kClassicHold, held);
+@@ -80,6 +153,20 @@
+     Memory::Write8(address + 0x29, input ? kNoError : static_cast<uint8_t>(-1));
+     Memory::Write8(address + kUnifiedFormat, kClassicAccDpdFormat);
+     if (input == nullptr) return;
++    if (input->remote != 0) {
++        // WPADStatus: buttons, the raw accelerometer (KPAD's acc is -x, -z, y of it), no pointer marks.
++        Memory::Write8(address + 0x28, kCoreDevice);
++        Memory::Write8(address + kUnifiedFormat, kCoreAccDpdFormat);
++        Memory::Write16(address, static_cast<uint16_t>(input->buttons));
++        Memory::Write16(address + kUnifiedAcc, RawAcc(-input->acc[0]));
++        Memory::Write16(address + kUnifiedAcc + 2, RawAcc(input->acc[2]));
++        Memory::Write16(address + kUnifiedAcc + 4, RawAcc(-input->acc[1]));
++        for (uint32_t i = 0; i < 4; ++i) {
++            Memory::Write16(address + kUnifiedDpdObjects + i * 8, 0x3FF);
++            Memory::Write16(address + kUnifiedDpdObjects + i * 8 + 2, 0x3FF);
++        }
++        return;
++    }
+     Memory::Write16(address + kUnifiedClassicButtons, static_cast<uint16_t>(input->buttons));
+     Memory::Write16(address + kUnifiedClassicLeftX, static_cast<uint16_t>(RawStick(input->leftStickX)));
+     Memory::Write16(address + kUnifiedClassicLeftY, static_cast<uint16_t>(RawStick(input->leftStickY)));
+@@ -91,10 +178,10 @@
  #endif
  
  } // namespace
@@ -52,7 +155,7 @@ diff --git a/runtime/src/hle/input/kpad.cpp b/runtime/src/hle/input/kpad.cpp
      if (chan >= g_channels.size() || statusPtr == 0 || count == 0) return 0;
      KartPadMobileClassicInputSnapshot input{};
      try {
-@@ -103,18 +114,18 @@
+@@ -103,18 +190,18 @@
          return 0;
      }
  #else
@@ -80,7 +183,7 @@ diff --git a/runtime/src/hle/input/kpad.cpp b/runtime/src/hle/input/kpad.cpp
      if (chan >= g_channels.size() || statusPtr == 0 || count == 0) return 0;
      KartPadMobileClassicInputSnapshot input{};
      const bool connected = ReadInput(chan, input);
-@@ -127,11 +138,11 @@
+@@ -127,11 +214,11 @@
      }
      return connected ? 1 : 0;
  #else
@@ -117,7 +220,7 @@ diff --git a/runtime/src/hle/input/wpad.cpp b/runtime/src/hle/input/wpad.cpp
  
  #include <cstdint>
  
-@@ -107,19 +109,19 @@
+@@ -107,19 +109,23 @@
  }
  PPC_NATIVE_OVERRIDE(801C0B9C, WPADSetDataFormat_HLE, int32_t, (uint32_t chan, int32_t format), (chan, format));
  
@@ -137,7 +240,11 @@ diff --git a/runtime/src/hle/input/wpad.cpp b/runtime/src/hle/input/wpad.cpp
 -    if (typePtr != 0) {
 +#if defined(__SWITCH__) || defined(KARTPAD_CLASSIC_INPUT_HOST)
 +    if (KartPadMobileIsControllerConnected(chan)) {
-+        if (typePtr != 0) Memory::Write32(typePtr, 2); // WPAD_DEV_CLASSIC
++        uint32_t type = 2; // WPAD_DEV_CLASSIC
++#if defined(__SWITCH__)
++        if (KartPadMobileIsMotionRemote(chan)) type = WpadContract::kExtensionCore; // motion controls
++#endif
++        if (typePtr != 0) Memory::Write32(typePtr, type);
 +        return kStatusOk;
 +    }
 +#endif
@@ -145,7 +252,7 @@ diff --git a/runtime/src/hle/input/wpad.cpp b/runtime/src/hle/input/wpad.cpp
          Memory::Write32(typePtr, WpadContract::kExtensionCore);
      }
      return WpadContract::kErrorNoController;
-@@ -133,16 +135,16 @@
+@@ -133,16 +139,16 @@
  }
  PPC_NATIVE_OVERRIDE(801C0EC4, WPADControlMotor_HLE, void, (uint32_t chan, uint32_t command), (chan, command));
  

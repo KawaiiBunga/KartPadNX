@@ -290,6 +290,9 @@ do_transform() {
   local hot_order=()
   [[ -n "${KARTPAD_SECTION_ORDER:-}" && -f "$KARTPAD_SECTION_ORDER" ]] && hot_order=(--hot-order "$KARTPAD_SECTION_ORDER")
   python3 "$repo/builder/inline-leaf-calls.py" "$translation_dir/build_shards" ${hot_order[@]+"${hot_order[@]}"}
+  # Return-address stores before calls to functions that only save and restore LR, and the nonvolatile
+  # write-backs a boundary guard needs back (after the guard injectors above).
+  python3 "$repo/builder/elide-call-lr-stores.py" "$translation_dir/build_shards"
   # CPU pass, last: the passes above match the translator's original access text.
   if [[ "${KARTPAD_CPU_REWRITES:-$cpu_rewrites_default}" == "1" ]]; then
     python3 "$repo/builder/flat-guest-displacement.py" "$translation_dir/build_shards"

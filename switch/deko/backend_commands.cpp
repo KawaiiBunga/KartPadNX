@@ -405,9 +405,34 @@ void log_gpu_operation_context() {
 // kChunk barriers the work is handed to the GPU with a fence, and the CPU waits for the fence
 // kInFlight chunks back: at most ~kChunk * kInFlight * 3 entries outstanding. Ordinary frames stay
 // well ahead of that and never wait.
+//
+// perf.cfg gpu_barrier_dedupe (default 1): a barrier with no GPU work recorded since the previous one in
+// the same command list, and no invalidation that one lacked, is left out; the previous barrier already
+// orders everything (a pass end followed by the next pass begin, an upload's trailing barrier followed by
+// the next upload's leading one). "Work" is every operation WorkStats counts. A list's first barrier is
+// always recorded. Skipped barriers still count toward the ring flow control below, which therefore keeps
+// its old bound. perf.cfg gpu_l2_trim (default 1): see list_start_barrier (dk.h).
+uint64_t work_recorded() {
+  const WorkStats &w = g_work;
+  return w.draws + w.passes + w.texUploads + w.bufUploads + w.bufToTex + w.texToTex + w.texToBuf + w.bufToBuf;
+}
 void barrier(uint32_t extraInvalidations) {
-  dkCmdBufBarrier(R.cmd, DkBarrier_Full,
-                  DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | extraInvalidations);
+  static const bool dedupe = !kartpad_opt || kartpad_opt("gpu_barrier_dedupe", 1) != 0;
+  static const bool l2Trim = !kartpad_opt || kartpad_opt("gpu_l2_trim", 1) != 0;
+  static uint64_t lastWork = ~0ull, lastList = ~0ull;
+  static uint32_t lastFlags = 0;
+  const uint32_t flags =
+      DkInvalidateFlags_Image | extraInvalidations | (l2Trim ? 0u : uint32_t(DkInvalidateFlags_L2Cache));
+  const uint64_t work = work_recorded(), list = submit_stats().submits;
+  if (dedupe && work == lastWork && list == lastList && (flags & ~lastFlags) == 0) {
+    ++g_work.barriersSkipped;
+  } else {
+    lastFlags = work == lastWork && list == lastList ? lastFlags | flags : flags;
+    lastWork = work;
+    lastList = list;
+    ++g_work.barriers;
+    dkCmdBufBarrier(R.cmd, DkBarrier_Full, flags);
+  }
   constexpr unsigned kChunk = 96, kInFlight = 6;
   static std::array<DkFence, kInFlight> fences{};
   static std::array<bool, kInFlight> pending{};
@@ -422,6 +447,161 @@ void barrier(uint32_t extraInvalidations) {
   pending[next] = true;
   next = (next + 1) % kInFlight;
 }
+} // namespace kd
+
+void swdk::list_start_barrier() {
+  static const bool l2Trim = !kartpad_opt || kartpad_opt("gpu_l2_trim", 1) != 0;
+  if (l2Trim)
+    dkCmdBufBarrier(R.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+}
+
+// ---- perf.cfg gpu_timing 1: a GPU timestamp after the barrier that begins each render pass and after
+// the one that ends it (both full barriers, so the pass runs alone in between), and one where the frame
+// opens. A frame's timestamps are read once a fence recorded at the next frame's open has signalled, so
+// the CPU never waits for them; a frame still running when its slot comes round again is dropped.
+namespace kd {
+namespace {
+constexpr uint32_t kTimingSlots = 8, kTimingMarks = 256;  // a course load records ~100 passes a frame
+constexpr uint16_t kMarkBegin = 0xFFFF, kMarkFrame = 0xFFFE;
+struct TimingSlot {
+  DkFence fence{};
+  bool pending = false;
+  uint32_t marks = 0;
+  std::array<uint16_t, kTimingMarks> label{};
+};
+struct PassTotal {
+  uint64_t ns = 0, count = 0, maxNs = 0;
+};
+struct Timing {
+  Block reports;
+  std::array<TimingSlot, kTimingSlots> slots;
+  uint32_t current = 0;
+  bool active = false;
+  std::vector<std::string> names;
+  std::unordered_map<std::string, uint16_t> ids;
+  std::vector<PassTotal> totals;
+  uint64_t frames = 0, dropped = 0, overflow = 0, spanNs = 0, passNs = 0, maxSpanNs = 0;
+} timing;
+bool timing_enabled() {
+  static const bool on = kartpad_opt && kartpad_opt("gpu_timing", 0) != 0;
+  return on;
+}
+uint64_t timing_value(uint32_t slot, uint32_t mark) {
+  // A report is 16 bytes: the counter value, then the GPU timestamp (nanoseconds).
+  return reinterpret_cast<volatile const uint64_t *>(timing.reports.cpu)[(slot * kTimingMarks + mark) * 2 + 1];
+}
+void timing_read(uint32_t index) {
+  TimingSlot &s = timing.slots[index];
+  if (!s.pending)
+    return;
+  s.pending = false;
+  if (dkFenceWait(&s.fence, 0) != DkResult_Success) {
+    ++timing.dropped;
+    return;
+  }
+  if (s.marks < 2)
+    return;
+  const uint64_t first = timing_value(index, 0), last = timing_value(index, s.marks - 1);
+  if (last <= first)
+    return;
+  ++timing.frames;
+  timing.spanNs += last - first;
+  timing.maxSpanNs = std::max(timing.maxSpanNs, last - first);
+  for (uint32_t m = 1; m < s.marks; ++m) {
+    if (s.label[m] >= kMarkFrame || s.label[m - 1] != kMarkBegin)
+      continue;
+    const uint64_t a = timing_value(index, m - 1), b = timing_value(index, m);
+    if (b < a)
+      continue;
+    PassTotal &t = timing.totals[s.label[m]];
+    t.ns += b - a;
+    t.maxNs = std::max(t.maxNs, b - a);
+    ++t.count;
+    timing.passNs += b - a;
+  }
+}
+// `label` null: a pass begins; otherwise the pass with that label ended.
+void timing_mark(const std::string *label, uint16_t kind = kMarkBegin) {
+  if (!timing.active)
+    return;
+  TimingSlot &s = timing.slots[timing.current];
+  if (s.marks >= kTimingMarks) {
+    ++timing.overflow;
+    return;
+  }
+  uint16_t id = kind;
+  if (label) {
+    auto it = timing.ids.find(*label);
+    if (it == timing.ids.end()) {
+      if (timing.names.size() >= kMarkFrame)
+        return;
+      it = timing.ids.emplace(*label, uint16_t(timing.names.size())).first;
+      timing.names.push_back(label->empty() ? "(unlabelled)" : *label);
+      timing.totals.emplace_back();
+    }
+    id = it->second;
+  }
+  s.label[s.marks] = id;
+  dkCmdBufReportCounter(R.cmd, DkCounter_Timestamp,
+                        timing.reports.gpu + uint64_t(timing.current * kTimingMarks + s.marks) * 16);
+  ++s.marks;
+}
+} // namespace
+} // namespace kd
+
+void swdk::gpu_timing_frame_start() {
+  auto &t = kd::timing;
+  if (!kd::timing_enabled())
+    return;
+  if (!t.reports) {
+    t.reports = block_create(kd::kTimingSlots * kd::kTimingMarks * 16, "GPU pass timing");
+    if (!t.reports)
+      return;
+    std::memset(t.reports.cpu, 0, t.reports.size);
+    dklog("GPU timing on (perf.cfg gpu_timing): per-pass GPU time in the 30 s statistics");
+  }
+  // The frame that just finished: its fence signals once everything recorded before it has run.
+  if (t.active) {
+    kd::TimingSlot &previous = t.slots[t.current];
+    dkCmdBufSignalFence(R.cmd, &previous.fence, true);
+    previous.pending = true;
+  }
+  t.current = uint32_t(R.frame % kd::kTimingSlots);
+  kd::timing_read(t.current);
+  t.slots[t.current].marks = 0;
+  t.active = true;
+  kd::timing_mark(nullptr, kd::kMarkFrame);
+}
+
+void swdk::gpu_timing_report(double presents) {
+  auto &t = kd::timing;
+  if (!kd::timing_enabled() || t.frames == 0)
+    return;
+  std::vector<size_t> order(t.totals.size());
+  for (size_t i = 0; i < order.size(); ++i)
+    order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return t.totals[a].ns > t.totals[b].ns; });
+  const double f = double(t.frames);
+  std::string top;
+  for (size_t i = 0; i < order.size() && i < 10; ++i) {
+    const auto &p = t.totals[order[i]];
+    if (p.count == 0)
+      break;
+    char item[160];
+    std::snprintf(item, sizeof item, "%s%s %.2f ms (%.1fx, max %.2f)", top.empty() ? "" : "; ",
+                  t.names[order[i]].c_str(), double(p.ns) / f / 1e6, double(p.count) / f, double(p.maxNs) / 1e6);
+    top += item;
+  }
+  dklog("GPU time per frame (%llu of %.0f frames read, %llu dropped, %llu mark overflows): frame span %.2f ms "
+        "(max %.2f), render passes %.2f ms; %s",
+        (unsigned long long)t.frames, presents, (unsigned long long)t.dropped, (unsigned long long)t.overflow,
+        double(t.spanNs) / f / 1e6, double(t.maxSpanNs) / 1e6, double(t.passNs) / f / 1e6, top.c_str());
+  for (auto &p : t.totals)
+    p = {};
+  t.frames = t.dropped = t.overflow = t.spanNs = t.passNs = t.maxSpanNs = 0;
+}
+
+namespace kd {
 Binding *binding(BoundGroup &g, uint32_t b) {
   if (g.group)
     for (auto &e : g.group->entries)
@@ -524,6 +704,7 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
   bind_pipeline();
 #endif
   ++state.draws;
+  ++g_work.draws;
   auto p = state.pipeline;
   auto issue = [&] {
     if (indexed) {
@@ -651,12 +832,15 @@ __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
     kd::GpuCheckpoint checkpoint("begin render pass");
     kd::open();
     kd::barrier();
+    kd::timing_mark(nullptr);
     kd::state = {};
     auto *v = kd::find_view(view.Get());
     auto *d = depth ? kd::find_view(depth.Get()) : nullptr;
     if (!v || !v->tex->valid)
       swdk::fatal("Invalid native render target");
     const DkImageView *targets[] = {&v->view};
+    ++swdk::g_work.passes;
+    swdk::g_work.passPixels += uint64_t(v->tex->width >> v->baseMip) * (v->tex->height >> v->baseMip);
     dkCmdBufBindRenderTargets(swdk::R.cmd, targets, 1, d ? &d->view : nullptr);
     swdk::set_view(0, 0, v->tex->width >> v->baseMip, v->tex->height >> v->baseMip);
     kd::state.target = view;
@@ -682,6 +866,7 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
   kd::record_pass(p, [target, label] {
     kd::GpuCheckpoint checkpoint("end render pass");
     kd::barrier();
+    kd::timing_mark(&label);
     if (swdk::capture_frame()) {
       auto *v = kd::find_view(target.Get());
       if (v && v->tex->valid) {
@@ -788,6 +973,7 @@ void __wrap_wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t c
   kd::record_pass(p, [=] { kd::draw(true, count, instances, first, base, firstInstance); });
 }
 void __wrap_wgpuQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer *b) {
+  swdk::frame_prewait();  // the GPU wait for the next frame's slot, outside the lock (dk.h)
   kd::Lock l(kd::mutex);
   kd::open();
   for (size_t i = 0; i < n; ++i)
@@ -811,6 +997,7 @@ void __wrap_wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffe
     kd::GpuCheckpoint checkpoint("buffer copy", so, off, n);
     kd::open();
     kd::barrier();
+    ++swdk::g_work.bufToBuf;
     dkCmdBufCopyBuffer(swdk::R.cmd, source->mem.gpu + so, d->mem.gpu + off, n);
     // DMA writes can replace uniforms/storage at an address the shader has
     // already cached. L2 invalidation alone does not invalidate that cache.
@@ -848,6 +1035,8 @@ void __wrap_wgpuCommandEncoderCopyTextureToTexture(WGPUCommandEncoder e,
     }
     DkImageRect sr{sx, sy, s.origin.z, w, h, n.depthOrArrayLayers},
         dr{dx, dy, d.origin.z, w, h, n.depthOrArrayLayers};
+    ++swdk::g_work.texToTex;
+    swdk::g_work.texToTexPixels += uint64_t(w) * h * n.depthOrArrayLayers;
     dkCmdBufCopyImage(swdk::R.cmd, &sv, &sr, &dv, &dr, 0);
     kd::barrier();
     checkpoint.finish(true);
@@ -877,6 +1066,8 @@ void __wrap_wgpuCommandEncoderCopyBufferToTexture(WGPUCommandEncoder e,
                         : layout.rowsPerImage;
     DkCopyBuf b{s->mem.gpu + layout.offset, row, row * rows};
     DkImageRect r{d.origin.x, d.origin.y, d.origin.z, n.width, n.height, n.depthOrArrayLayers};
+    ++swdk::g_work.bufToTex;
+    swdk::g_work.bufToTexBytes += uint64_t(row) * rows * n.depthOrArrayLayers;
     dkCmdBufCopyBufferToImage(swdk::R.cmd, &b, &dv, &r, 0);
     kd::barrier();
     s->used();
@@ -905,6 +1096,7 @@ void __wrap_wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder e,
         layout.rowsPerImage == WGPU_COPY_STRIDE_UNDEFINED ? n.height : layout.rowsPerImage;
     DkCopyBuf b{d->mem.gpu + layout.offset, row, row * rows};
     DkImageRect r{s.origin.x, s.origin.y, s.origin.z, n.width, n.height, n.depthOrArrayLayers};
+    ++swdk::g_work.texToBuf;
     dkCmdBufCopyImageToBuffer(swdk::R.cmd, &sv, &r, &b, 0);
     kd::barrier(DkInvalidateFlags_Shader);
     checkpoint.finish(true);
@@ -923,6 +1115,7 @@ void __wrap_wgpuCommandEncoderClearBuffer(WGPUCommandEncoder e, WGPUBuffer b, ui
     std::vector<uint8_t> zero(n);
     auto temp = swdk::block_create(n, "buffer clear");
     memcpy(temp.cpu, zero.data(), n);
+    ++swdk::g_work.bufToBuf;
     dkCmdBufCopyBuffer(swdk::R.cmd, temp.gpu, d->mem.gpu + off, n);
     swdk::block_free_deferred(temp.block);
     kd::barrier(DkInvalidateFlags_Shader);
@@ -933,6 +1126,7 @@ void __wrap_wgpuCommandEncoderClearBuffer(WGPUCommandEncoder e, WGPUBuffer b, ui
 // Queue writes execute before subsequent command buffers, under the same lock.
 void __wrap_wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer h, uint64_t off, const void *data,
                                  size_t n) {
+  swdk::frame_prewait();
   kd::Lock l(kd::mutex);
   auto b = kd::required(kd::buffers, h, __func__);
   kd::GpuCheckpoint checkpoint("buffer upload", off, n);
@@ -940,6 +1134,8 @@ void __wrap_wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer h, uint64_t off, const 
   kd::barrier();
   auto temp = kd::upload_allocation(n);
   memcpy(temp->mem.cpu, data, n);
+  ++swdk::g_work.bufUploads;
+  swdk::g_work.bufUploadBytes += n;
   dkCmdBufCopyBuffer(swdk::R.cmd, temp->mem.gpu, b->mem.gpu + off, n);
   temp->used();
   kd::barrier(DkInvalidateFlags_Shader);
@@ -949,9 +1145,20 @@ void __wrap_wgpuQueueWriteTexture(WGPUQueue q, const WGPUTexelCopyTextureInfo *d
                                   const void *data, size_t bytes,
                                   const WGPUTexelCopyBufferLayout *layout,
                                   const WGPUExtent3D *size) {
+  // perf.cfg gpu_upload_defer (default 1): with no frame open, an upload copies its pixels to staging
+  // now and records the GPU copy when the next frame opens (kd::flush_deferred_uploads, from kd::open),
+  // instead of opening the frame itself, which waits for the GPU to release the frame slot. The GX
+  // worker's texture loads waited there 26% of the time in Eden's menus, holding Aurora's renderer
+  // mutex, so the frame worker's seal waited behind them (13%).
+  static const bool deferOn = !kartpad_opt || kartpad_opt("gpu_upload_defer", 1) != 0;
+  if (!deferOn)
+    swdk::frame_prewait();
   kd::Lock l(kd::mutex);
-  kd::open();
-  kd::barrier();
+  const bool deferred = deferOn && !swdk::R.frameOpen && !swdk::R.synchronous;
+  if (!deferred) {
+    kd::open();
+    kd::barrier();
+  }
   auto *t = kd::find_texture(dst->texture);
   kd::GpuCheckpoint checkpoint("texture upload", size->width, size->height, size->depthOrArrayLayers);
   auto v = kd::level_view(t, dst->mipLevel);
@@ -968,9 +1175,39 @@ void __wrap_wgpuQueueWriteTexture(WGPUQueue q, const WGPUTexelCopyTextureInfo *d
   DkCopyBuf b{temp->mem.gpu, pitch, pitch * rows};
   DkImageRect r{dst->origin.x, dst->origin.y, dst->origin.z,
                 size->width,   size->height,  size->depthOrArrayLayers};
+  ++swdk::g_work.texUploads;
+  swdk::g_work.texUploadBytes += uint64_t(row) * rows * size->depthOrArrayLayers;
+  if (deferred) {
+    // Busy until flush_deferred_uploads records its fence: neither reused from the pool nor retired.
+    temp->pending = true;
+    temp->pendingAfterSubmit = UINT64_MAX;
+    kd::deferredUploads.push_back({kd::keep(dst->texture), temp, dst->mipLevel, b, r});
+    checkpoint.finish(true);
+    return;
+  }
   dkCmdBufCopyBufferToImage(swdk::R.cmd, &b, &v, &r, 0);
   temp->used();
   kd::barrier();
   checkpoint.finish(true);
 }
 }
+
+namespace kd {
+std::vector<DeferredUpload> deferredUploads;
+
+void flush_deferred_uploads() {
+  if (deferredUploads.empty())
+    return;
+  barrier();
+  for (auto &u : deferredUploads) {
+    auto *t = find_texture(u.texture.Get());
+    if (!t || !t->valid)
+      continue;
+    auto v = level_view(t, u.mip);
+    dkCmdBufCopyBufferToImage(swdk::R.cmd, &u.source, &v, &u.rect, 0);
+    u.staging->used();
+  }
+  deferredUploads.clear();
+  barrier();
+}
+} // namespace kd

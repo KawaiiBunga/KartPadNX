@@ -27,6 +27,8 @@ public:
         bool ok = std::fwrite(source.data(), 1, source.size(), file) == source.size();
         if (std::fflush(file) != 0) ok = false;
         if (std::fclose(file) != 0) ok = false;
+        // Horizon's rename never replaces an existing file: drop the previous capture first.
+        if (ok) std::remove(path.c_str());
         ready_ = ok && std::rename(temp.c_str(), path.c_str()) == 0;
         phase("tint-enter");
     }
@@ -45,7 +47,10 @@ public:
             key_.c_str(), stage_, bytes_, state) > 0;
         if (std::fflush(file) != 0) ok = false;
         if (std::fclose(file) != 0) ok = false;
-        if (ok) std::rename(temp.c_str(), path.c_str());
+        if (ok) {
+            std::remove(path.c_str());
+            std::rename(temp.c_str(), path.c_str());
+        }
     }
 private:
     std::string key_, directory_, name_;

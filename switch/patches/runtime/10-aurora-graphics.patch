@@ -5016,6 +5016,106 @@ diff --git a/aurora-main/lib/gfx/depth_peek.cpp b/aurora-main/lib/gfx/depth_peek
 +} // namespace testing
 +
 +} // namespace aurora::gfx::depth_peek
+diff --git a/aurora-main/lib/gfx/efb_ram_copy.cpp b/aurora-main/lib/gfx/efb_ram_copy.cpp
+--- a/aurora-main/lib/gfx/efb_ram_copy.cpp
++++ b/aurora-main/lib/gfx/efb_ram_copy.cpp
+@@ -14,6 +14,8 @@
+ 
+ #include <magic_enum.hpp>
+ 
++extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
++
+ namespace aurora::gfx::efb_ram {
+ namespace {
+ 
+@@ -68,6 +70,10 @@
+   uint32_t hostHeight = 0;
+   HostPixelOrder order = HostPixelOrder::RGBA;
+   AsyncState state = AsyncState::Idle;
++  // What this slot last wrote to `dest` (the 0xff prefill, then each readback). The guest only reads
++  // its probe, so different bytes there mean the buffer was freed and the memory reused.
++  std::array<uint8_t, kAsyncReadbackMaxBytes> written{};
++  size_t writtenSize = 0;
+ };
+ 
+ std::vector<PendingCopy> g_pending;
+@@ -135,17 +141,34 @@
+     return;
+   }
+   auto& slot = it->second;
++  bool released = false;
+   if (status == wgpu::MapAsyncStatus::Success) {
+     const auto* pixels = static_cast<const uint8_t*>(slot.buffer.GetConstMappedRange(0, slot.bufferSize));
+-    if (pixels != nullptr) {
++    const size_t outputSize = encoded_size(slot.format, slot.width, slot.height);
++    std::array<uint8_t, kAsyncReadbackMaxBytes> encoded;
++    if (pixels == nullptr || outputSize > encoded.size()) {
++      // nothing to write
++    } else if (!encode(encoded.data(), outputSize, slot.format, slot.width, slot.height, pixels, slot.hostWidth,
++                       slot.hostHeight, slot.bytesPerRow, slot.order)) {
++      Log.error("Failed to encode async EFB RAM copy format=0x{:x} size={}x{}", static_cast<unsigned>(slot.format),
++                slot.width, slot.height);
++    } else if (slot.writtenSize == 0 || std::memcmp(slot.dest, slot.written.data(), slot.writtenSize) != 0) {
++      // The map lands frames after the copy. If the guest has since freed the probe buffer, the memory
++      // belongs to something else: a 2P race start's scene restart put a RaceCamera there, and this
++      // write turned its angles into NaN (nw4r triangular.h:287 panic). Drop the slot instead; the next
++      // copy to this address starts a fresh one.
++      static uint32_t dropped = 0;
++      if (dropped++ < 16) {
++        Log.warn("Async EFB RAM readback for {} dropped: the destination changed since the last write",
++                 slot.dest);
++      }
++      released = true;
++    } else {
+       // Writes guest RAM from the event-queue thread while the guest may be reading it. The only
+       // consumer min/maxes depth for a fade factor, so a torn tile just mixes two frames' depths.
+-      const size_t outputSize = encoded_size(slot.format, slot.width, slot.height);
+-      if (!encode(slot.dest, outputSize, slot.format, slot.width, slot.height, pixels, slot.hostWidth, slot.hostHeight,
+-                  slot.bytesPerRow, slot.order)) {
+-        Log.error("Failed to encode async EFB RAM copy format=0x{:x} size={}x{}", static_cast<unsigned>(slot.format),
+-                  slot.width, slot.height);
+-      }
++      std::memcpy(slot.dest, encoded.data(), outputSize);
++      std::memcpy(slot.written.data(), encoded.data(), outputSize);
++      slot.writtenSize = outputSize;
+       // Guest RAM written from outside the embedder, so nothing bumps its write generation and a
+       // texture cached over this range would keep its digest.
+       notify_guest_write(slot.dest, outputSize);
+@@ -155,6 +178,9 @@
+     Log.warn("Async EFB RAM readback mapping failed {}: {}", magic_enum::enum_name(status), message);
+   }
+   slot.state = AsyncState::Idle;
++  if (released) {
++    g_asyncSlots.erase(it);
++  }
+ }
+ 
+ // Runs the completion callbacks for maps whose GPU work has finished. Must not
+@@ -190,7 +216,9 @@
+   const size_t encodedSize = encoded_size(format, width, height);
+   // Offscreen copies resolve on a separate pass list that the sealed frame's
+   // native render does not replay, so they stay on the lazy path.
+-  bool async = !is_offscreen() && encodedSize != 0 && encodedSize <= kAsyncReadbackMaxBytes;
++  // perf.cfg efb_async_readback (default 1): 0 resolves small CPU-visible copies on the lazy path too.
++  static const bool asyncAllowed = !kartpad_opt || kartpad_opt("efb_async_readback", 1) != 0;
++  bool async = asyncAllowed && !is_offscreen() && encodedSize != 0 && encodedSize <= kAsyncReadbackMaxBytes;
+   if (async) {
+     std::lock_guard lock{g_asyncMutex};
+     const auto it = g_asyncSlots.find(dest);
+@@ -198,10 +226,12 @@
+       if (g_asyncSlots.size() >= kMaxAsyncSlots) {
+         async = false;
+       } else {
+-        g_asyncSlots.try_emplace(dest);
++        auto& slot = g_asyncSlots.try_emplace(dest).first->second;
+         // No readback has landed here yet. 0xff decodes to far Z, which the probe reads as unobstructed
+         // so a new flare fades in; zero-filled RAM would decode as fully occluded.
+         std::memset(dest, 0xff, encodedSize);
++        slot.written.fill(0xff);
++        slot.writtenSize = encodedSize;
+         notify_guest_write(dest, encodedSize);
+       }
+     }
 diff --git a/aurora-main/lib/gfx/pipeline_cache.cpp b/aurora-main/lib/gfx/pipeline_cache.cpp
 --- a/aurora-main/lib/gfx/pipeline_cache.cpp
 +++ b/aurora-main/lib/gfx/pipeline_cache.cpp
