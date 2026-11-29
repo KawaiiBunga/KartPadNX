@@ -9,8 +9,9 @@ switch/kartpad/data, and with --rr Retro Rewind in switch/kartpad/retro-rewind),
 has to be imported on the Switch.
 
 Runs on Windows with nothing installed. Every tool is a pinned, hash-checked portable
-download kept under --data (see tools.json). Stages are resumable: each records what it was
-built from in <data>/state and is skipped when nothing changed.
+download kept under --data (see tools.json; on Linux tools-linux.json replaces the Windows
+tools, and devkitPro's own Linux host programs do the link). Stages are resumable: each records
+what it was built from in <data>/state and is skipped when nothing changed.
 
   tools      .NET runtime, CMake, Ninja, nodtool, LLVM 19.1.7, devkitPro target files
   toolkit    prebuilt KartPad-NX parts (aio/toolkit/make-toolkit.py) -> <data>/ws
@@ -24,7 +25,8 @@ built from in <data>/state and is skipped when nothing changed.
   rr-sd      with --rr: the built version's full Retro Rewind pack
              -> <out>/switch/kartpad/retro-rewind/RetroRewind6
 
-Lines starting with "@@" are JSON progress events for the frontend; everything else is log.
+On Windows, lines starting with "@@" are JSON progress events for the frontend; everything else
+is log.
 """
 import argparse
 import concurrent.futures
@@ -46,6 +48,8 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
+IS_WIN = os.name == 'nt'
+EXE = '.exe' if IS_WIN else ''
 USER_AGENT = 'KartPadNX-Builder/1.0'
 EXPECT_DOL = '80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05'
 EXPECT_REL = '16d9d146112541fefea701ecb5bc1a496f9d50e4a752fbb5b6778e7c6399f67d'
@@ -77,11 +81,20 @@ class Failure(Exception):
 
 LOG = None
 OUT_LOCK = threading.RLock()   # the devkitPro job prints from a background thread
+_progress_step = {}            # Linux: (kind, item) -> last 10% step printed
 
 
 def emit(**event):
     with OUT_LOCK:
-        print('@@' + json.dumps(event), flush=True)
+        if IS_WIN:
+            print('@@' + json.dumps(event), flush=True)
+            return
+        kind, total = event.get('progress'), event.get('total')
+        if kind and total:
+            item, pct = event.get('item', ''), min(100, event.get('done', 0) * 100 // total)
+            if _progress_step.get((kind, item)) != pct // 10:
+                _progress_step[(kind, item)] = pct // 10
+                print(f'  {kind} {item}: {pct}%', flush=True)
 
 
 def log(msg):
@@ -108,6 +121,9 @@ def sha256_file(path, chunk=1 << 20):
 
 
 def total_ram_gb():
+    if not IS_WIN:
+        return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / (1 << 30)
+
     class MEMORYSTATUSEX(ctypes.Structure):
         _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong),
                     ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
@@ -313,6 +329,8 @@ def extract_zip(archive, dest, strip=0, include=None, label=None, workers=8):
             for info, out in bucket:
                 with z.open(info) as src, open(out, 'wb') as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
+                if not IS_WIN and info.create_system == 3 and (info.external_attr >> 16) & 0o111:
+                    os.chmod(out, ((info.external_attr >> 16) & 0o777) | 0o600)   # keep the x bit
                 with lock:
                     done[0] += info.file_size
 
@@ -328,8 +346,8 @@ def extract_zip(archive, dest, strip=0, include=None, label=None, workers=8):
 
 
 def extract_tar(archive, dest, mode, strip=0, include=None, label=None):
-    """Extract selected members; links become copies of their targets (Windows has no
-    unprivileged symlinks)."""
+    """Extract selected members; on Windows links become copies of their targets (no
+    unprivileged symlinks there), elsewhere they stay links and file modes are kept."""
     dest = Path(dest)
     links = []
     count = 0
@@ -347,12 +365,34 @@ def extract_tar(archive, dest, mode, strip=0, include=None, label=None):
                 out.parent.mkdir(parents=True, exist_ok=True)
                 with t.extractfile(m) as src, open(out, 'wb') as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
+                if not IS_WIN:
+                    os.chmod(out, (m.mode & 0o777) | 0o600)
                 count += 1
                 if count % 500 == 0:
                     emit(progress='extract', item=label or Path(archive).name, done=count, total=0)
             elif m.issym() or m.islnk():
                 links.append((rel, m.linkname, m.issym()))
+    root = os.path.abspath(dest)
     for rel, target, sym in links:
+        if not IS_WIN:
+            out = dest / rel
+            if sym and target.startswith('/'):
+                inside = _strip(target.lstrip('/'), strip)
+                target = inside and os.path.relpath(dest / inside, out.parent)
+            src = os.path.abspath(out.parent / target if sym else dest / _strip(target, strip))
+            if not target or os.path.commonpath([root, src]) != root:
+                continue   # points outside the part that is kept
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if out.is_symlink() or out.exists():
+                out.unlink()
+            if sym:
+                os.symlink(target, out)
+            elif os.path.isfile(src):
+                try:
+                    os.link(src, out)
+                except OSError:
+                    shutil.copy(src, out)
+            continue
         if sym:
             tgt = PurePosixPath(rel).parent / target if not target.startswith('/') else PurePosixPath(_strip(target.lstrip('/'), strip))
         else:
@@ -422,6 +462,10 @@ class Background:
 # ----------------------------------------------------------------------------- tools ---
 
 class Tools:
+    # Linux: devkitPro host programs the image layer may lack, and the nxtools command for each.
+    WRAPPED = {'tools/bin/elf2nro': 'elf2nro', 'tools/bin/nacptool': 'nacptool', 'tools/bin/bin2s': 'bin2s',
+               'tools/bin/uam': 'uam', 'portlibs/switch/bin/aarch64-none-elf-pkg-config': 'pkg-config'}
+
     def __init__(self, data, manifest, shim):
         self.data = Path(data)
         self.root = self.data / 'tools'
@@ -429,10 +473,10 @@ class Tools:
         self.m = manifest
         self.shim = Path(shim) if shim else None
         self.python = Path(sys.executable)
-        self.dotnet = self.root / 'dotnet' / 'dotnet.exe'
-        self.cmake = self.root / 'cmake' / 'bin' / 'cmake.exe'
-        self.ninja = self.root / 'ninja' / 'ninja.exe'
-        self.nodtool = self.root / 'nodtool' / 'nodtool.exe'
+        self.dotnet = self.root / 'dotnet' / ('dotnet' + EXE)
+        self.cmake = self.root / 'cmake' / 'bin' / ('cmake' + EXE)
+        self.ninja = self.root / 'ninja' / ('ninja' + EXE)
+        self.nodtool = self.root / 'nodtool' / ('nodtool' + EXE)
         self.llvm = self.root / 'llvm'
         self.dkp = self.root / 'devkitpro'
 
@@ -452,7 +496,7 @@ class Tools:
                 continue
             if dest.exists():
                 shutil.rmtree(dest)
-            if bundle and bundle.has_tool(name):
+            if IS_WIN and bundle and bundle.has_tool(name):
                 bundle.install_tool(name, dest)
             else:
                 self.download_tool(name, dest, keep_downloads)
@@ -471,6 +515,8 @@ class Tools:
         elif spec['type'] == 'file':
             dest.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(arc, dest / fname)
+            if not IS_WIN:
+                os.chmod(dest / fname, 0o755)
         if not keep_downloads:
             arc.unlink(missing_ok=True)
 
@@ -485,7 +531,9 @@ class Tools:
             shutil.rmtree(self.dkp)
         arc = docker_blob(spec, self.dl / 'devkitpro-layer.tar.gz')
         emit(progress='extract', item='devkitPro', done=0, total=0)
-        extract_tar(arc, self.dkp, 'r:gz', strip=spec['strip'], include=spec['include'], label='devkitPro')
+        # Linux also keeps the layer's own host programs (g++ driver with GNU ld, elf2nro, ...).
+        include = spec['include'] + ([] if IS_WIN else ['devkitA64/', 'tools/'])
+        extract_tar(arc, self.dkp, 'r:gz', strip=spec['strip'], include=include, label='devkitPro')
         self.fix_devkitpro()
         if not keep_downloads:
             arc.unlink(missing_ok=True)
@@ -493,9 +541,13 @@ class Tools:
         log('devkitpro ready')
 
     def finish(self):
-        self.install_shims()
-        for exe in (self.dotnet, self.cmake, self.ninja, self.nodtool, self.llvm / 'bin/clang.exe',
-                    self.llvm / 'bin/ld.lld.exe', self.dkp / 'libnx/switch.ld'):
+        if IS_WIN:
+            self.install_shims()
+        else:
+            self.install_wrappers()
+        for exe in (self.dotnet, self.cmake, self.ninja, self.nodtool, self.llvm / f'bin/clang{EXE}',
+                    self.llvm / f'bin/ld.lld{EXE}', self.dkp / 'libnx/switch.ld',
+                    self.dkp / f'devkitA64/bin/aarch64-none-elf-g++{EXE}'):
             if not exe.exists():
                 raise Failure(f'tool missing after install: {exe}')
 
@@ -533,6 +585,18 @@ class Tools:
             if not t.exists() or t.stat().st_size != self.shim.stat().st_size or sha256_file(t) != sha256_file(self.shim):
                 shutil.copyfile(self.shim, t)
 
+    def install_wrappers(self):
+        """Linux: a missing host program runs its nxtools.py port, as nxshim.exe does on Windows. So does
+        pkg-config when the system has none for devkitPro's pkg-config script to call."""
+        for rel, tool in self.WRAPPED.items():
+            path = self.dkp / rel
+            if path.is_file() and (tool != 'pkg-config' or shutil.which('pkg-config')):
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f'#!/bin/sh\nexec "${{KPNX_PYTHON:-python3}}" "$KPNX_NXTOOLS" {tool} "$@"\n', encoding='utf-8')
+            os.chmod(path, 0o755)
+            log(f'devkitPro {path.name}: using the nxtools port')
+
 
 # -------------------------------------------------------------------------- process ---
 
@@ -541,10 +605,12 @@ class Runner:
         self.t = tools
         self.ws = Path(ws)
         env = dict(os.environ)
-        sysroot = os.environ.get('SystemRoot', r'C:\Windows')
+        sysroot = Path(os.environ.get('SystemRoot', r'C:\Windows'))
+        system = [sysroot / 'System32', sysroot] if IS_WIN else \
+            [tools.dkp / 'tools/bin', tools.dkp / 'devkitA64/bin', os.environ.get('PATH', '/usr/bin:/bin')]
         env['PATH'] = os.pathsep.join(str(p) for p in (
             tools.llvm / 'bin', tools.cmake.parent, tools.ninja.parent, tools.dotnet.parent, tools.python.parent,
-            tools.nodtool.parent, Path(sysroot) / 'System32', Path(sysroot)))
+            tools.nodtool.parent, *system))
         env.update({
             'DEVKITPRO': fwd(tools.dkp), 'DOTNET_ROOT': str(tools.dotnet.parent),
             'DOTNET_CLI_TELEMETRY_OPTOUT': '1', 'DOTNET_NOLOGO': '1', 'DOTNET_ROLL_FORWARD': 'Major',
@@ -977,6 +1043,8 @@ def cmake_configure_cmd(run, profile, bdir, tr):
             pgo_args.append(f'-DKARTPAD_PGO_INSTR_PROFILE={fwd(ws / "private/pgo" / (name + ".profdata"))}')
     dkp = fwd(t.dkp)
     llvm = t.llvm / 'bin'
+    # Windows links with LLVM lld through nxtools; Linux with devkitPro's GNU ld, as the Docker build does.
+    linker = llvm / 'ld.lld.exe' if IS_WIN else t.dkp / 'devkitA64/bin/aarch64-none-elf-ld'
     # The hardware-tested v9 configuration (docs/VANILLA-GPU-HANDOFF.md) for both
     # games: Retro Rewind hit the same course-load GPU timeout (2348-0006, FIFO
     # full, 2026-10-25). Set explicitly so a reused build directory follows it.
@@ -987,9 +1055,9 @@ def cmake_configure_cmd(run, profile, bdir, tr):
            '-DCMAKE_BUILD_TYPE=Release',
            f'-DCMAKE_EXE_LINKER_FLAGS="-L{dkp}/libnx/lib" "-L{dkp}/portlibs/switch/lib" -fPIE "-specs={dkp}/libnx/switch.specs"',
            f'-DPython3_EXECUTABLE={fwd(t.python)}',
-           f'-DCMAKE_AR={fwd(llvm / "llvm-ar.exe")}', f'-DCMAKE_RANLIB={fwd(llvm / "llvm-ranlib.exe")}',
-           f'-DCMAKE_LINKER={fwd(llvm / "ld.lld.exe")}', f'-DCMAKE_STRIP={fwd(llvm / "llvm-strip.exe")}',
-           f'-DDKP_NM={fwd(llvm / "llvm-nm.exe")}', f'-DDKP_OBJCOPY={fwd(llvm / "llvm-objcopy.exe")}',
+           f'-DCMAKE_AR={fwd(llvm / ("llvm-ar" + EXE))}', f'-DCMAKE_RANLIB={fwd(llvm / ("llvm-ranlib" + EXE))}',
+           f'-DCMAKE_LINKER={fwd(linker)}', f'-DCMAKE_STRIP={fwd(llvm / ("llvm-strip" + EXE))}',
+           f'-DDKP_NM={fwd(llvm / ("llvm-nm" + EXE))}', f'-DDKP_OBJCOPY={fwd(llvm / ("llvm-objcopy" + EXE))}',
            f'-DKARTPAD_PROFILE={profile}', '-DKARTPAD_BUILD_GRAPHICS=ON', '-DKARTPAD_ENABLE_FULL_APP=ON',
            '-DKARTPAD_DEKO_DEBUG=OFF', '-DKARTPAD_DEKO_GPU_CHECKPOINTS=OFF',
            f'-DKARTPAD_DEKO_GPU_FLUSHES={gpu_flushes}',
@@ -1009,11 +1077,22 @@ def cmake_configure_cmd(run, profile, bdir, tr):
     return cmd
 
 
+def copy_link_script(ws):
+    """Linux: switch/CMakeLists.txt links through builder/link-switch.sh, which the toolkit (builder/*.py
+    only) lacks; take it from the checkout this file runs from."""
+    src = HERE.parent.parent / 'builder/link-switch.sh'
+    if not src.is_file():
+        raise Failure(f'{src} not found: run the Linux builder from a git checkout of KartPadNX')
+    shutil.copyfile(src, ws / 'builder/link-switch.sh')
+
+
 def configure_and_build(run, profile, jobs):
     p = PROFILES[profile]
     ws, t = run.ws, run.t
     bdir = ws / p['build']
     llvm = t.llvm / 'bin'
+    if not IS_WIN:
+        copy_link_script(ws)
     run.python('integrate-deko.py')
     record_shard_mtimes(ws / p['translation'] / 'build_shards', shard_build_key(ws, profile))
     cmd = cmake_configure_cmd(run, profile, bdir, ws / p['translation'])
@@ -1028,7 +1107,7 @@ def configure_and_build(run, profile, jobs):
             progress=ninja_progress(p['app']), quiet=True)
     elf = bdir / 'kartpad_full.elf'
     nro = bdir / p['nro']
-    out = subprocess.run([str(llvm / 'llvm-nm.exe'), str(elf)], capture_output=True, text=True).stdout
+    out = subprocess.run([str(llvm / ('llvm-nm' + EXE)), str(elf)], capture_output=True, text=True).stdout
     start = next((l.split()[0] for l in out.splitlines() if l.split()[-1:] == ['_start']), None)
     if start != '0000000000000000':
         nro.unlink(missing_ok=True)
@@ -1037,9 +1116,37 @@ def configure_and_build(run, profile, jobs):
     return nro
 
 
+def stdlib_zstd():
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        return None
+
+
+def zstd_compress(raw):
+    """pack-payloads.py's compression: level 19 with long-distance matching (8 MB window, the launcher
+    decoder's default). Python 3.14's own module, else the zstd program."""
+    workers = min(os.cpu_count() or 1, 8)
+    zstd = stdlib_zstd()
+    if zstd:
+        opts = {zstd.CompressionParameter.compression_level: 19,
+                zstd.CompressionParameter.enable_long_distance_matching: 1}
+        try:
+            return zstd.compress(raw, options={**opts, zstd.CompressionParameter.nb_workers: workers})
+        except zstd.ZstdError:
+            return zstd.compress(raw, options=opts)  # libzstd built without threads
+    exe = shutil.which('zstd')
+    if not exe:
+        raise Failure('no zstd compressor: use Python 3.14 or install the zstd program')
+    r = subprocess.run([exe, '-19', '--long=23', f'-T{workers}', '-q', '-c'], input=raw, capture_output=True)
+    if r.returncode or not r.stdout:
+        raise Failure('zstd failed: ' + r.stderr.decode('utf-8', 'replace')[-300:])
+    return r.stdout
+
+
 def pack_launcher(run, nros, out_dir):
     """builder/pack-payloads.py + the launcher's nx_create_nro, without recompiling it."""
-    from compression import zstd
     sys.path.insert(0, str(HERE))
     import nxtools
     ws = run.ws
@@ -1053,13 +1160,7 @@ def pack_launcher(run, nros, out_dir):
         p = PROFILES[profile]
         raw = nro.read_bytes()
         emit(progress='pack', item=p['app'], done=0, total=0)
-        # pack-payloads.py: level 19 with long-distance matching.
-        opts = {zstd.CompressionParameter.compression_level: 19,
-                zstd.CompressionParameter.enable_long_distance_matching: 1}
-        try:
-            comp = zstd.compress(raw, options={**opts, zstd.CompressionParameter.nb_workers: min(os.cpu_count() or 1, 8)})
-        except zstd.ZstdError:
-            comp = zstd.compress(raw, options=opts)  # libzstd built without threads
+        comp = zstd_compress(raw)
         (stage_dir / 'payload' / p['payload']).write_bytes(comp)
         stamp = re.search(rb'KARTPAD-BUILD [0-9]{4}-[0-9TZ:-]+', raw)
         entries.append({'variant': p['variant'], 'file': p['payload'], 'raw_size': len(raw),
@@ -1123,7 +1224,10 @@ def fnv1a(data, h=FNV_OFFSET):
 
 def _low_priority():
     try:
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
+        if IS_WIN:
+            ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
+        else:
+            os.nice(10)
     except Exception:
         pass
 
@@ -1247,14 +1351,57 @@ def stage_rr_sd(state, tools, spec, out_dir):
     return True
 
 
+def check_system(args):
+    """--check (Linux): what this machine lacks for a build. Exit 1 on a blocker."""
+    import platform
+    probe = Path(args.data).absolute()
+    while not probe.exists():
+        probe = probe.parent
+    free, ram = shutil.disk_usage(probe).free / (1 << 30), total_ram_gb()
+    libc = ' '.join(platform.libc_ver())
+    zstd = 'python 3.14' if stdlib_zstd() else 'zstd program' if shutil.which('zstd') else ''
+    toolkit = args.toolkit or args.bundle
+    rows = [  # label, ok, detail, blocks the build
+        ('cpu', platform.machine() == 'x86_64', f'{platform.machine()} (the pinned tools are x86-64)', False),
+        ('memory', ram >= 8, f'{ram:.1f} GB (8 GB recommended)', False),
+        ('disk', free >= 15, f'{free:.0f} GB free at {probe} (15 GB needed)', False),
+        ('libc', libc.startswith('glibc'), f'{libc} (devkitPro host tools need glibc)', False),
+        ('zstd', bool(zstd), zstd or 'needs Python 3.14 or the zstd program', True),
+        ('toolkit', bool(toolkit) and Path(toolkit).is_file(), toolkit or 'give --bundle KartPadNX-Builder.data', True),
+    ]
+    if args.disc:
+        rows.append(('disc', args.disc.is_file(), str(args.disc), True))
+    print('KartPad-NX builder, system check')
+    for label, ok, detail, blocks in rows:
+        print(f'  {label:<9}{"ok" if ok else "MISSING" if blocks else "WARNING":<9}{detail}')
+    print('  pkg-config: ' + ('system' if shutil.which('pkg-config') else 'nxtools stub'))
+    print('  downloads: .NET, CMake, Ninja, nodtool, LLVM (tools-linux.json), devkitPro (Docker Hub); all pinned')
+    bad = [label for label, ok, _, blocks in rows if blocks and not ok]
+    print('\nBlockers: ' + ', '.join(bad) if bad else '\nNothing blocks a build.')
+    return 1 if bad else 0
+
+
+def load_manifest(path):
+    """tools.json; on Linux each entry of tools-linux.json replaces the one of the same name."""
+    m = json.loads(Path(path).read_text(encoding='utf-8'))
+    overlay = Path(path).with_name('tools-linux.json')
+    if not IS_WIN and overlay.is_file():
+        m.update({k: v for k, v in json.loads(overlay.read_text(encoding='utf-8')).items() if not k.startswith('_')})
+    return m
+
+
 def main():
     global LOG
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--data', required=True, type=Path)
-    ap.add_argument('--disc', required=True, type=Path)
-    ap.add_argument('--out', required=True, type=Path)
+    ap.add_argument('--data', type=Path, required=IS_WIN,
+                    help='work folder; Linux default: ~/.local/share/kartpadnx-builder')
+    ap.add_argument('--disc', type=Path, required=IS_WIN)
+    ap.add_argument('--out', type=Path, required=IS_WIN, help='SD card folder; Linux default: ./KartPadNX-SD')
     ap.add_argument('--rr', action='store_true',
-                    help="also build Retro Rewind, and put its matching RetroRewind6 folder in --out")
+                    help="also build Retro Rewind, and put its matching RetroRewind6 folder in --out "
+                         "(the default on Linux)")
+    ap.add_argument('--no-rr', action='store_true', help='Linux: build only the base game')
+    ap.add_argument('--check', action='store_true', help='Linux: report what is missing and exit')
     ap.add_argument('--rr-sd', action='store_true', help=argparse.SUPPRESS)  # older frontends; implied by --rr
     ap.add_argument('--jobs', type=int, default=0)
     ap.add_argument('--toolkit', default=None)
@@ -1269,6 +1416,14 @@ def main():
     ap.add_argument('--nro-only', action='store_true',
                     help='only the launcher NRO in --out: no game files or RetroRewind6 folder (web builder)')
     args = ap.parse_args()
+    if not IS_WIN:
+        args.data = args.data or Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'kartpadnx-builder'
+        args.out = args.out or Path('KartPadNX-SD')
+        args.rr = args.rr or not args.no_rr
+    if args.check:
+        return check_system(args)
+    if not args.disc:
+        ap.error('--disc is required')
 
     data = args.data.resolve()
     (data / 'logs').mkdir(parents=True, exist_ok=True)
@@ -1278,7 +1433,7 @@ def main():
     log(f'KartPad-NX AIO builder: data={data} out={args.out} jobs={jobs} profiles={",".join(profiles)}')
     t0 = time.time()
     try:
-        manifest = json.loads(args.manifest.read_text(encoding='utf-8'))
+        manifest = load_manifest(args.manifest)
         state = State(data / 'state')
         tools = Tools(data, manifest, args.shim or (data / 'tools' / 'bin' / 'nxshim.exe'))
         bundle = Bundle(args.bundle) if args.bundle else None
