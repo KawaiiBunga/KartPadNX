@@ -5,3 +5,4 @@
 *.cmake text eol=lf
 CMakeLists.txt text eol=lf
 switch/patches/runtime/series text eol=lf
+aio/linux/kartpadnx-builder text eol=lf
