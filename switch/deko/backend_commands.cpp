@@ -418,22 +418,32 @@ uint64_t work_recorded() {
   const WorkStats &w = g_work;
   return w.draws + w.passes + w.texUploads + w.bufUploads + w.bufToTex + w.texToTex + w.texToBuf + w.bufToBuf;
 }
-void barrier(uint32_t extraInvalidations) {
+// perf.cfg gpu_light_barriers (default 0): the barriers at render pass begin and end (`light`) wait for
+// fragment work only (DkBarrier_Fragments, which still waits for idle and invalidates the texture cache)
+// instead of a full barrier, which also syncs the channel's other engines and ends the GPFIFO entry with
+// prefetch off. Every copy-engine operation keeps full barriers on both sides, and a light barrier never
+// stands in for a full one in the deduplication below.
+void barrier(uint32_t extraInvalidations, bool light) {
   static const bool dedupe = !kartpad_opt || kartpad_opt("gpu_barrier_dedupe", 1) != 0;
   static const bool l2Trim = !kartpad_opt || kartpad_opt("gpu_l2_trim", 1) != 0;
+  static const bool lightOn = kartpad_opt && kartpad_opt("gpu_light_barriers", 0) != 0;
   static uint64_t lastWork = ~0ull, lastList = ~0ull;
   static uint32_t lastFlags = 0;
+  static DkBarrier lastMode = DkBarrier_Full;
+  const DkBarrier mode = light && lightOn ? DkBarrier_Fragments : DkBarrier_Full;
   const uint32_t flags =
       DkInvalidateFlags_Image | extraInvalidations | (l2Trim ? 0u : uint32_t(DkInvalidateFlags_L2Cache));
   const uint64_t work = work_recorded(), list = submit_stats().submits;
-  if (dedupe && work == lastWork && list == lastList && (flags & ~lastFlags) == 0) {
+  const bool sameWindow = work == lastWork && list == lastList;
+  if (dedupe && sameWindow && (flags & ~lastFlags) == 0 && mode <= lastMode) {
     ++g_work.barriersSkipped;
   } else {
-    lastFlags = work == lastWork && list == lastList ? lastFlags | flags : flags;
+    lastFlags = sameWindow ? lastFlags | flags : flags;
+    lastMode = sameWindow ? std::max(lastMode, mode) : mode;
     lastWork = work;
     lastList = list;
     ++g_work.barriers;
-    dkCmdBufBarrier(R.cmd, DkBarrier_Full, flags);
+    dkCmdBufBarrier(R.cmd, mode, flags);
   }
   constexpr unsigned kChunk = 96, kInFlight = 6;
   static std::array<DkFence, kInFlight> fences{};
@@ -581,7 +591,9 @@ bool draw_timing_enabled() {
   return on;
 }
 void draw_mark(uint32_t mark) {
-  dkCmdBufBarrier(R.cmd, DkBarrier_Full, 0);
+  // Primitives: a 3D wait-for-idle. A full barrier also ends a GPFIFO entry, and ~600 of them a frame,
+  // outside barrier()'s ring flow control, filled the command ring (Eden hung at the first sampled frame).
+  dkCmdBufBarrier(R.cmd, DkBarrier_Primitives, 0);
   dkCmdBufReportCounter(R.cmd, DkCounter_Timestamp, drawTiming.reports.gpu + uint64_t(mark) * 16);
 }
 void draw_timing_read() {
@@ -1083,7 +1095,7 @@ __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
   kd::record(e, [view, depth, color, clear, clearDepth, z, label = kd::passes[p].label] {
     kd::GpuCheckpoint checkpoint("begin render pass");
     kd::open();
-    kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u);  // perf.cfg gpu_zcull: device.cpp
+    kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u, true);  // perf.cfg gpu_zcull: device.cpp
     kd::timing_mark(nullptr);
     kd::state = {};
     if (kd::draw_timing_enabled())
@@ -1130,7 +1142,8 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
   auto label = pass.label;
   kd::record_pass(p, [target, label] {
     kd::GpuCheckpoint checkpoint("end render pass");
-    kd::barrier();
+    // The zcull flag here too, so the next pass begin's barrier (which carries it) is deduplicated.
+    kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u, true);
     kd::timing_mark(&label);
     if (kd::trace_frame())
       swdk::dklog("trace:   %s end: %llu draws", label.c_str(), (unsigned long long)kd::state.draws);
@@ -1201,6 +1214,33 @@ void __wrap_wgpuRenderPassEncoderSetScissorRect(WGPURenderPassEncoder p, uint32_
     dkCmdBufSetScissors(swdk::R.cmd, 0, &s, 1);
   });
 }
+} // extern "C"
+
+void kartpad_deko_pass_clear(WGPURenderPassEncoder p, const float color[4], bool clearColor, bool clearAlpha,
+                             bool clearDepth, float depth, unsigned x, unsigned y, unsigned width, unsigned height) {
+  const std::array<float, 4> c{color[0], color[1], color[2], color[3]};
+  kd::record_pass(p, [=] {
+    const uint32_t mask = (clearColor ? uint32_t(DkColorMask_RGB) : 0u) | (clearAlpha ? uint32_t(DkColorMask_A) : 0u);
+    const bool depthToo = clearDepth && kd::state.depthTarget;
+    if ((!mask && !depthToo) || width == 0 || height == 0)
+      return;
+    const DkScissor s{x, y, width, height};
+    dkCmdBufSetScissors(swdk::R.cmd, 0, &s, 1);
+    if (mask) {
+      dkCmdBufClearColor(swdk::R.cmd, 0, mask, c.data());
+      ++swdk::g_work.clears;
+      swdk::g_work.clearPixels += uint64_t(width) * height;
+    }
+    if (depthToo) {
+      dkCmdBufClearDepthStencil(swdk::R.cmd, true, depth, 0, 0);
+      ++swdk::g_work.clears;
+      swdk::g_work.clearPixels += uint64_t(width) * height;
+    }
+    dkCmdBufSetScissors(swdk::R.cmd, 0, &kd::state.scissor, 1);  // the pass's own scissor again
+  });
+}
+
+extern "C" {
 void __wrap_wgpuRenderPassEncoderSetBlendConstant(WGPURenderPassEncoder p, const WGPUColor *color) {
   auto c = *color;
   kd::record_pass(p, [=] { dkCmdBufSetBlendConst(swdk::R.cmd, c.r, c.g, c.b, c.a); });

@@ -80,7 +80,8 @@ struct GpuCheckpoint {
 
 // Frame helpers: a full barrier, open the frame if needed, drain the queue (CPU readback).
 // (with the command ring's flow control: backend_commands.cpp)
-void barrier(uint32_t extraInvalidations = 0);
+// light: a render pass boundary (perf.cfg gpu_light_barriers: a fragment barrier instead of a full one).
+void barrier(uint32_t extraInvalidations = 0, bool light = false);
 // Records the texture uploads QueueWriteTexture deferred while no frame was open (backend_commands.cpp).
 void flush_deferred_uploads();
 // Copies out of hardware-compressed render targets (backend_commands.cpp). draw_copy draws `sv` into

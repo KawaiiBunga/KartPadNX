@@ -401,6 +401,77 @@ no Maxwell compression, so every clear and every draw's colour/depth traffic was
     hash, vertices, blend/zwrite).
   - Aurora edits are recorded by `builder/regen-runtime-patches.py` (needs GNU `diff` on PATH; GitHub
     Desktop's git has one); it also picked up the tilt-steering settings rows earlier sessions left unrecorded.
+- **Round 3** (`rr-gpu4`, `base-gpu4`; Eden 1.5x: same picture, 0 copies and 3 clears a race frame, was 16):
+  - `gpu_max_aniso` (default 4): Aurora's `maxTextureAnisotropy` was never set, so it defaulted to 16 and
+    GX_ANISO_4 textures were filtered at 16x (GX_ANISO_2 at 8x); the Wii's own maximum is 4x. No sampler in
+    an Eden menu/TT run asked for anisotropy, so this guards tracks that do. The first sampler at each
+    level is logged (`samplers: first with anisotropy N`).
+  - `gpu_light_barriers` (default 0, for the hardware A/B): render pass begin/end barriers become
+    `DkBarrier_Fragments` + texture invalidate; copy-engine operations keep full barriers, and the dedupe
+    never lets a light barrier stand in for a full one. With `gpu_zcull 1` the pass-end barrier now carries
+    the zcull flag too (otherwise each pass begin recorded an extra barrier: 68 a frame instead of 40).
+  - `gpu_timing 2`'s per-draw marks use `DkBarrier_Primitives` (a 3D wait-for-idle): full barriers there,
+    ~600 a sampled frame outside the ring flow control, hung Eden (the 2348-0006 mechanism on hardware).
+  - The direct texture-object getters re-check against a full GX HLE drain every 1024th call after the
+    first 256 (was every 64th); no log has ever recorded a mismatch (runtime `gx_texture.cpp`, patch 06).
+  - PGO (`pgo_stale_with.py s1-rr`): 41 functions without profile, all small runtime ones (the renderer
+    wrappers edited here, input and settings from the tilt work); they come back with the next retrain.
+- **Next hardware session** (FTP): deploy rr-gpu4/base-gpu4; run A at 1.5x with `gpu_timing 2` and
+  `gpu_frame_trace 3600` (two races, ideally one track); run B adds `gpu_zcull 1` and `gpu_light_barriers 1`
+  (relaunch, same track). Read: frame span and per-pass time against the rr-gpu1 session, the time
+  outside passes (the copies are gone), the costliest draws, and any zcull artifacts on decals/shadows.
+- **Round 4: the fragment shaders** (Aurora `gx/shader.cpp`, patch 09; builds `rr-gpu6`). The seed's 2,319
+  fragment shaders average ~300 Maxwell instructions (DKSH code size; native Switch games run 20-80), and
+  ~2.8M fragments a 1.5x frame at that cost is ~11 ms at 307 MHz, the measured scene pass. The cause is the
+  bit-exact TEV combiner: every stage wraps each input to 8 bits (`tev_overflow`), rounds it to an
+  integer, lerps in integers and converts back. A two-stage test shader compiled by the host uam: 106
+  instructions exact, 22 as float math (the same with integer registers between stages: 106, so keeping
+  registers as integers does not help).
+  - Wrap elision (exact): inputs already in [0, 1] skip `tev_overflow` (texture, raster, konst and constant
+    inputs, registers a clamping stage wrote last; registers loaded from uniforms keep it). Eden cold
+    compile: fragment code -20% on average (mean 2,711 vs 3,392 bytes over the first 520).
+  - Fast TEV: a stage with normalized A/B/C, ADD or SUB, scale 1 and clamp is `clamp(d + bias +- mix(a, b,
+    c))` in floats, within one step of 1/255 of the exact result. Shaders with a comparison stage stay
+    exact (an equality test could flip), and so does the alpha of a shader with an alpha test (cutout
+    edges stay where they were).
+  - Every changed module gets a new stage key (XXH3 of its WGSL), so the seed's fragment shaders no longer
+    match: the new ones come from booting the build in Eden with the boot preload compiling every recipe
+    (no course needs driving: recipes are the complete list), then `deko-training.py pack-dksh` of the seed
+    and Eden's `dksh_local.bin`. ~25 min in Eden (uam ~0.3-0.5 s a shader, one thread).
+  - Done 2026-12-01: Eden's cold boot compiled all 9,535 recipes (1,189 s; 2,119 new fragment shaders, no
+    vertex shader changed); first 358 new fragment shaders: code mean 1,842 vs 3,392 bytes (-46%), median
+    1,536 vs 3,328. Seed now 8,507 shaders / 39.5 MB / 25,140 stage records (`*.before-20261201.*` kept;
+    Eden inputs in `private/deko-training/eden-20261201-gpu6`). With Eden's local cache emptied the build
+    compiled nothing and preloaded in 46.6 s, as before. Pictures against rr-gpu4 (runs/pic-gpu4, pic-gpu6):
+    the static course select differs by 1-2 steps on 22% of pixels and by nothing above 32; race frames
+    95% identical, the rest on moving things (smoke, timer, minimap icon). Builds `rr-gpu6s`, `base-gpu6s`.
+- **Hardware, rr-gpu4 at 1.5x** (`private/perf/hw-gpu4-20261201`, stock clocks, `gpu_timing 2`): races 34-38
+  presents/s, GPU frame span 14.1-15.6 ms (max 23-24), still GPU-bound. Time outside render passes 0.3 ms
+  (rr-gpu1: 1.3 ms: the copies are gone); copy conversions 0.98 ms (1.16). A sampler at anisotropy 4 was
+  created on the console, so the 16x default did apply somewhere. Costliest draws (barrier-inflated):
+  full-screen blended quads of 1.25 ms each, two or three in the scene pass, and one of 1.27 ms in pass
+  10; two big meshes (720 and 924 vertices) at 1.6-2.0 ms; Aurora's copy clears drawn as full-target
+  triangles at 0.46 ms each, three a frame; in menus one background quad at 2.73 ms and two at 1.27 ms.
+  (A 3,712 s "STALL" in the log is the console sleeping mid-race: the next frame ran on at 39 FPS.)
+- **Round 5** (`rr-gpu7`, `base-gpu7` = gpu6 + this): Aurora's copy clears (`clear::render`, patch 10) are
+  hardware clears of the rectangle (`kartpad_deko_pass_clear`; deko3d sets `ClearBufferFlags::Scissor`, so
+  clears respect the scissor), not a full-target draw writing depth through frag_depth. Eden: 8 of a race
+  frame's 11 clears are these; race frames 96.7% identical to rr-gpu6, the rest moving things.
+- **Hardware, rr-gpu7 at 1.5x** (`private/perf/hw-gpu7-20261201`, CPU 1020 / GPU 307 / EMC 1331 MHz the whole
+  session): **225 of 236 race seconds at >= 58 FPS**, 4.5% of race frames late, 4 seconds below 50 (race
+  starts and loads). GPU frame span 8.4-10 ms (rr-gpu4: 14-16), scene pass 3.4-4.8 ms (7.9-8.9), the
+  second scene pass 1.7-2.7 ms (3.0). No draw costs more than ~0.85 ms; the full-screen quads went from
+  1.25 to 0.43-0.5 ms; no copy-clear draws remain. Menus: most seconds 55-59 FPS (was ~48). The console's
+  own recipe database holds 50 recipes the seed lacks (64 stages compiled once at the first boot; preload
+  13.3 s).
+- **A/B, same build** (`private/perf/hw-gpu7b-20261201`): `gpu_zcull 1` + `gpu_light_barriers 1` gave race GPU
+  spans of 9.2-9.5 ms against 8.4-10 ms without, and the scene pass on matching windows read 4.2-4.4 ms
+  against 3.4-3.7: no gain, so both stay off. Late race frames 3.5% vs 4.5% is within the noise of
+  different track stretches (and `gpu_timing 2`'s sampled frames are themselves late, one in 120).
+  perf.cfg on the console is now `gpu_timing 1` only.
+- Menus at stock clocks still run ~48 FPS (frame p50 21 ms with every thread 23-39% busy): the frame-end
+  `GXDrawDone` (`func_80219FB0`) serializes guest, GX HLE thread and GX worker, as the October doc found.
+  Eden's menu profile (runs/gpu3-menuprof): 88% of the guest's waits are that call. Not changed here.
 
 ## Shared setup for the translator items (1, 2, 5, 6)
 

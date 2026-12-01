@@ -517,6 +517,14 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
     k.lodClampMin = std::min(sd.lodMinClamp, sd.lodMaxClamp);
     k.lodClampMax = std::max(sd.lodMinClamp, sd.lodMaxClamp);
     k.maxAnisotropy = float(std::max<uint16_t>(sd.maxAnisotropy, 1));
+    {
+        static uint32_t seenAniso = 0;  // bit n: a sampler with anisotropy n has been logged
+        const uint32_t a = std::min<uint32_t>(sd.maxAnisotropy, 31);
+        if (a > 1 && !(seenAniso & (1u << a))) {
+            seenAniso |= 1u << a;
+            dklog("samplers: first with anisotropy %u (%s)", a, label_of(sd.label));
+        }
+    }
     if (sd.compare != WGPUCompareFunction_Undefined) {
         k.compareEnable = true;
         k.compareOp = DkCompareOp(DkCompareOp_Never + (int(sd.compare) - int(WGPUCompareFunction_Never)));

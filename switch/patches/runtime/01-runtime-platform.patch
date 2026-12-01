@@ -2420,7 +2420,7 @@ diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
 --- a/runtime/src/main.cpp
 +++ b/runtime/src/main.cpp
-@@ -1,1391 +1,1429 @@
+@@ -1,1391 +1,1434 @@
 -#include <algorithm>
 -#include <atomic>
 -#include <cctype>
@@ -5055,6 +5055,11 @@ diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
 +            auroraConfig.windowPosX, auroraConfig.windowPosY);
 +        auroraConfig.allowJoystickBackgroundEvents = true;
 +        auroraConfig.disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
++        // KartPad, perf.cfg gpu_max_aniso (default 4): GX_ANISO_4 samples at this anisotropy, GX_ANISO_2 at half.
++        // Left at 0, Aurora used 16, so the game's 4x textures (the Wii's own maximum) were filtered at 16x:
++        // up to four times the texture work on angled surfaces such as the road.
++        auroraConfig.maxTextureAnisotropy =
++            static_cast<uint16_t>(std::clamp(kartpad_opt ? kartpad_opt("gpu_max_aniso", 4) : 4, 1, 16));
 +#if defined(__SWITCH__)
 +        // Horizon has one native fullscreen NWindow. Keep the full game on the
 +        // same proven window/backend contract as the hardware-tested GX fixture;

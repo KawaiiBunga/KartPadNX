@@ -123,7 +123,7 @@ diff --git a/aurora-main/lib/dolphin/gx/GXDispList.cpp b/aurora-main/lib/dolphin
 diff --git a/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp b/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp
 --- a/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp
 +++ b/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp
-@@ -1,595 +1,670 @@
+@@ -1,595 +1,673 @@
 -#include "gx.hpp"
 -#include "__gx.h"
 -
@@ -1309,6 +1309,9 @@ diff --git a/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp b/aurora-main/lib/dolp
 +            .clearDepth = false,
 +        }),
 +        .color = wgpu::Color{0.f, 0.f, 0.f, g_gxState.dstAlpha / 255.f},
++        .clearColor = false,
++        .clearAlpha = true,
++        .clearDepth = false,
 +    });
 +  }
 +  if (aurora::gx::render_target_has_alpha(g_gxState.pixelFmt)) {
@@ -7504,7 +7507,7 @@ diff --git a/aurora-main/lib/gx/pipeline.hpp b/aurora-main/lib/gx/pipeline.hpp
 diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 --- a/aurora-main/lib/gx/shader.cpp
 +++ b/aurora-main/lib/gx/shader.cpp
-@@ -1,2064 +1,2115 @@
+@@ -1,2064 +1,2219 @@
 -#include "../gfx/common.hpp"
 -
 -#include "../internal.hpp"
@@ -9993,10 +9996,43 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +  }
 +}
 +
++// KartPad: TEV's A/B/C inputs take the low 8 bits of a register (tev_overflow_*). An input already in
++// [0, 1] (texture, raster, konst and constant inputs, and registers a clamping stage wrote last) wraps to
++// itself, so its wrap is skipped: the same bytes, ~15 fewer ALU instructions per vec3 input per pixel.
++struct TevInputs {
++  bool a = false, b = false, c = false;  // normalized: already in [0, 1]
++};
++
++// KartPad fast TEV: the exact combiner converts every input to a byte, lerps in integers and converts back,
++// ~80% of a typical two-stage fragment shader's instructions (uam: 106 against 22 for the same math in
++// floats), which bound the scene pass at higher internal resolutions. A stage whose inputs are already in
++// [0, 1] (no 8-bit wrap), that clamps and does not scale, is computed as clamp(d + bias +- mix(a, b, c)) in
++// floats: within one step of 1/255 of the integer result, without the wrap or round trips. Comparison
++// stages and their shaders, and the alpha of a shader with an alpha test, stay exact.
++static bool tev_fast_stage(GXTevOp op, GXTevScale scale, bool clamp, TevInputs norm) {
++  return (op == GX_TEV_ADD || op == GX_TEV_SUB) && scale == GX_CS_SCALE_1 && clamp && norm.a && norm.b && norm.c;
++}
++
++static std::string tev_fast_op(GXTevOp op, GXTevBias bias, std::string_view a, std::string_view b,
++                               std::string_view c, std::string_view d, std::string_view type) {
++  const std::string_view biasExpr = bias == GX_TB_ADDHALF   ? " + (128.0 / 255.0)"sv
++                                    : bias == GX_TB_SUBHALF ? " - (128.0 / 255.0)"sv
++                                                            : ""sv;
++  return fmt::format("clamp({0}{1} {2} mix({3}, {4}, {5}), {6}(0.0), {6}(1.0))", d, biasExpr,
++                     op == GX_TEV_SUB ? '-' : '+', a, b, c, type);
++}
++
 +static std::string tev_color_op(GXTevOp op, GXTevBias bias, GXTevScale scale, bool clamp,
-+                                std::string_view a, std::string_view b, std::string_view c, std::string_view d) {
-+  const auto overflow = [](std::string_view reg) { return fmt::format("tev_overflow_vec3f({})", reg); };
-+  std::string expr = tev_op(op, bias, scale, overflow(a), overflow(b), overflow(c), d, "vec3(0)"sv, "vec3f"sv);
++                                std::string_view a, std::string_view b, std::string_view c, std::string_view d,
++                                TevInputs norm, bool fast) {
++  if (fast) {
++    return tev_fast_op(op, bias, a, b, c, d, "vec3f"sv);
++  }
++  const auto overflow = [](std::string_view reg, bool normalized) {
++    return normalized ? std::string(reg) : fmt::format("tev_overflow_vec3f({})", reg);
++  };
++  std::string expr = tev_op(op, bias, scale, overflow(a, norm.a), overflow(b, norm.b), overflow(c, norm.c), d,
++                            "vec3(0)"sv, "vec3f"sv);
 +  return clamp ? fmt::format("clamp({}, vec3f(0.0), vec3f(1.0))", expr)
 +               : fmt::format("clamp({}, vec3f(-1024.0 / 255.0), vec3f(1023.0 / 255.0))", expr);
 +}
@@ -10017,17 +10053,26 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +
 +static std::string tev_alpha_op(GXTevOp op, GXTevBias bias, GXTevScale scale, bool clamp,
 +                                std::string_view a, std::string_view b, std::string_view c, std::string_view d,
-+                                std::string_view colorA, std::string_view colorB) {
-+  const auto scalarOverflow = [](std::string_view reg) { return fmt::format("tev_overflow_f32({})", reg); };
++                                std::string_view colorA, std::string_view colorB, TevInputs norm,
++                                TevInputs colorNorm, bool fast) {
++  if (fast) {
++    return tev_fast_op(op, bias, a, b, c, d, "f32"sv);
++  }
++  const auto scalarOverflow = [](std::string_view reg, bool normalized) {
++    return normalized ? std::string(reg) : fmt::format("tev_overflow_f32({})", reg);
++  };
 +  std::string expr;
 +  if (alpha_compare_uses_color_inputs(op)) {
-+    const auto colorOverflow = [](std::string_view reg) { return fmt::format("tev_overflow_vec3f({})", reg); };
++    const auto colorOverflow = [](std::string_view reg, bool normalized) {
++      return normalized ? std::string(reg) : fmt::format("tev_overflow_vec3f({})", reg);
++    };
 +    // GX alpha compares R8/GR16/BGR24 using the color combiner's A/B inputs, while C and D remain the scalar alpha-combiner inputs.
-+    expr = tev_op(op, bias, scale, colorOverflow(colorA), colorOverflow(colorB), scalarOverflow(c), d, "0.0"sv,
-+                  "f32"sv);
++    expr = tev_op(op, bias, scale, colorOverflow(colorA, colorNorm.a), colorOverflow(colorB, colorNorm.b),
++                  scalarOverflow(c, norm.c), d, "0.0"sv, "f32"sv);
 +  } else {
 +    // The numeric RGB8 op aliases are the alpha combiner's A8 compares and therefore continue to compare scalar alpha A/B inputs here.
-+    expr = tev_op(op, bias, scale, scalarOverflow(a), scalarOverflow(b), scalarOverflow(c), d, "0.0"sv, "f32"sv);
++    expr = tev_op(op, bias, scale, scalarOverflow(a, norm.a), scalarOverflow(b, norm.b), scalarOverflow(c, norm.c), d,
++                  "0.0"sv, "f32"sv);
 +  }
 +  return clamp ? fmt::format("clamp({}, 0.0, 1.0)", expr) : fmt::format("clamp({}, -1024.0 / 255.0, 1023.0 / 255.0)", expr);
 +}
@@ -10634,8 +10679,56 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +  };
 +
 +  static std::array regName{"prev"sv, "tevreg0"sv, "tevreg1"sv, "tevreg2"sv};
++  // KartPad: which registers hold values in [0, 1] right now (TevInputs). A register loaded from the
++  // uniforms may hold any 11-bit value; one only declared starts at zero; a stage with clamp writes [0, 1].
++  std::array<bool, 4> regRgbNormalized{}, regAlphaNormalized{};
++  {
++    const auto loaded = info.loadsTevRegRgb | info.loadsTevRegAlpha;
++    for (size_t i = 0; i < regRgbNormalized.size(); ++i) {
++      regRgbNormalized[i] = regAlphaNormalized[i] = !loaded.test(i);
++    }
++  }
++  const auto colorArgNormalized = [&](GXTevColorArg arg) {
++    switch (arg) {
++    case GX_CC_CPREV: return regRgbNormalized[0];
++    case GX_CC_APREV: return regAlphaNormalized[0];
++    case GX_CC_C0: return regRgbNormalized[1];
++    case GX_CC_A0: return regAlphaNormalized[1];
++    case GX_CC_C1: return regRgbNormalized[2];
++    case GX_CC_A1: return regAlphaNormalized[2];
++    case GX_CC_C2: return regRgbNormalized[3];
++    case GX_CC_A2: return regAlphaNormalized[3];
++    default: return true;  // texture, raster, konst and constant inputs
++    }
++  };
++  const auto alphaArgNormalized = [&](GXTevAlphaArg arg) {
++    switch (arg) {
++    case GX_CA_APREV: return regAlphaNormalized[0];
++    case GX_CA_A0: return regAlphaNormalized[1];
++    case GX_CA_A1: return regAlphaNormalized[2];
++    case GX_CA_A2: return regAlphaNormalized[3];
++    default: return true;  // texture, raster, konst and constant inputs
++    }
++  };
++  // Fast TEV (tev_fast_stage): not in a shader with a comparison stage, whose equality tests one step of
++  // 1/255 could flip, and not for alpha when an alpha test reads it.
++  bool tevFastAllowed = true;
++  for (u32 idx = 0; idx < config.tevStageCount; ++idx) {
++    const auto& s = config.tevStages[idx];
++    const auto regular = [](GXTevOp op) { return op == GX_TEV_ADD || op == GX_TEV_SUB; };
++    tevFastAllowed = tevFastAllowed && regular(s.colorOp.op) && regular(s.alphaOp.op);
++  }
++  const bool tevFastAlphaAllowed = tevFastAllowed && !static_cast<bool>(config.alphaCompare);
 +  for (u32 idx = 0; idx < config.tevStageCount; ++idx) {
 +    const auto& stage = config.tevStages[idx];
++    const TevInputs colorNorm{colorArgNormalized(stage.colorPass.a), colorArgNormalized(stage.colorPass.b),
++                              colorArgNormalized(stage.colorPass.c)};
++    const TevInputs alphaNorm{alphaArgNormalized(stage.alphaPass.a), alphaArgNormalized(stage.alphaPass.b),
++                              alphaArgNormalized(stage.alphaPass.c)};
++    const bool colorFast =
++        tevFastAllowed && tev_fast_stage(stage.colorOp.op, stage.colorOp.scale, stage.colorOp.clamp, colorNorm);
++    const bool alphaFast =
++        tevFastAlphaAllowed && tev_fast_stage(stage.alphaOp.op, stage.alphaOp.scale, stage.alphaOp.clamp, alphaNorm);
 +    std::string colorA = color_arg_reg(stage.colorPass.a, idx, config, stage);
 +    std::string colorB = color_arg_reg(stage.colorPass.b, idx, config, stage);
 +    fragmentFn += fmt::format("\n    // TEV stage {}", idx);
@@ -10651,7 +10744,8 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +      std::string_view outReg = regName[stage.colorOp.outReg];
 +      std::string op = tev_color_op(
 +          stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, stage.colorOp.clamp, colorA, colorB,
-+          color_arg_reg(stage.colorPass.c, idx, config, stage), color_arg_reg(stage.colorPass.d, idx, config, stage));
++          color_arg_reg(stage.colorPass.c, idx, config, stage), color_arg_reg(stage.colorPass.d, idx, config, stage),
++          colorNorm, colorFast);
 +      fragmentFn += fmt::format("\n    {0} = vec4f({1}, {0}.a);", outReg, op);
 +    }
 +    {
@@ -10660,9 +10754,19 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +          stage.alphaOp.op, stage.alphaOp.bias, stage.alphaOp.scale, stage.alphaOp.clamp,
 +          alpha_arg_reg(stage.alphaPass.a, idx, config, stage), alpha_arg_reg(stage.alphaPass.b, idx, config, stage),
 +          alpha_arg_reg(stage.alphaPass.c, idx, config, stage), alpha_arg_reg(stage.alphaPass.d, idx, config, stage),
-+          colorA, colorB);
++          colorA, colorB, alphaNorm, colorNorm, alphaFast);
 +      fragmentFn += fmt::format("\n    {0}.a = {1};", outReg, op);
 +    }
++    // Both ops read their inputs as they were before this stage (the color op writes only .rgb, the alpha
++    // op only .a), so the flags change after both.
++    regRgbNormalized[stage.colorOp.outReg] = stage.colorOp.clamp;
++    regAlphaNormalized[stage.alphaOp.outReg] = stage.alphaOp.clamp;
++  }
++  {
++    // The copy into prev below (a last stage writing another register).
++    const auto& lastStage = config.tevStages[config.tevStageCount - 1];
++    regRgbNormalized[0] = regRgbNormalized[lastStage.colorOp.outReg];
++    regAlphaNormalized[0] = regAlphaNormalized[lastStage.alphaOp.outReg];
 +  }
 +
 +  {
@@ -11213,7 +11317,10 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +        "var tex{0}_samp: sampler;",
 +        i, i * 2, i * 2 + 1);
 +  }
-+  fragmentFn += "\n    prev = tev_overflow_vec4f(prev);";
++  // KartPad: an already [0, 1] prev wraps to itself (fog mixes it with an 8-bit color, staying in [0, 1]).
++  if (!regRgbNormalized[0] || !regAlphaNormalized[0]) {
++    fragmentFn += "\n    prev = tev_overflow_vec4f(prev);";
++  }
 +  if (config.alphaCompare) {
 +    const auto comp0 = alpha_compare(config.alphaCompare.comp0, config.alphaCompare.ref0);
 +    const auto comp1 = alpha_compare(config.alphaCompare.comp1, config.alphaCompare.ref1);

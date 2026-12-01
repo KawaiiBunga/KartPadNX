@@ -3945,6 +3945,64 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +}
 +void aurora_set_display_mode(AuroraDisplayMode mode) { aurora::window::set_display_mode(mode); }
 +AuroraDisplayMode aurora_get_display_mode() { return aurora::window::get_display_mode(); }
+diff --git a/aurora-main/lib/gfx/clear.cpp b/aurora-main/lib/gfx/clear.cpp
+--- a/aurora-main/lib/gfx/clear.cpp
++++ b/aurora-main/lib/gfx/clear.cpp
+@@ -2,6 +2,9 @@
+ 
+ #include "../webgpu/gpu.hpp"
+ #include "tracy/Tracy.hpp"
++#if defined(AURORA_GFX_DEKO3D)
++#include "kartpad_backend.h"
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -135,6 +138,30 @@
+ 
+ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, const wgpu::Extent3D& targetSize,
+             PipelineRef& currentPipeline) {
++#if defined(AURORA_GFX_DEKO3D)
++  // KartPad: a hardware clear of the rectangle (deko3d clears respect the scissor). The draw below cost
++  // ~0.46 ms a copy clear at 1.5x on the console: a full-target fragment pass writing depth through
++  // frag_depth. Viewport, scissor and pipeline state are left as they were.
++  {
++    uint32_t x = 0, y = 0, right = targetSize.width, bottom = targetSize.height;
++    if (data.useScissor) {
++      x = static_cast<uint32_t>(std::clamp<int32_t>(data.scissor.x, 0, static_cast<int32_t>(targetSize.width)));
++      y = static_cast<uint32_t>(std::clamp<int32_t>(data.scissor.y, 0, static_cast<int32_t>(targetSize.height)));
++      right = static_cast<uint32_t>(std::clamp<int32_t>(data.scissor.x + data.scissor.width, 0,
++                                                        static_cast<int32_t>(targetSize.width)));
++      bottom = static_cast<uint32_t>(std::clamp<int32_t>(data.scissor.y + data.scissor.height, 0,
++                                                         static_cast<int32_t>(targetSize.height)));
++    }
++    if (right <= x || bottom <= y) {
++      return;
++    }
++    const float color[4] = {static_cast<float>(data.color.r), static_cast<float>(data.color.g),
++                            static_cast<float>(data.color.b), static_cast<float>(data.color.a)};
++    kartpad_deko_pass_clear(pass.Get(), color, data.clearColor, data.clearAlpha, data.clearDepth,
++                            std::clamp(data.depth, 0.f, 1.f), x, y, right - x, bottom - y);
++    return;
++  }
++#endif
+   if (!bind_pipeline(data.pipeline, pass, currentPipeline)) {
+     return;
+   }
+diff --git a/aurora-main/lib/gfx/clear.hpp b/aurora-main/lib/gfx/clear.hpp
+--- a/aurora-main/lib/gfx/clear.hpp
++++ b/aurora-main/lib/gfx/clear.hpp
+@@ -12,6 +12,10 @@
+   float depth = 0.f;
+   bool useScissor = false;
+   ClipRect scissor{};
++  // What the pipeline writes (its PipelineConfig): the deko3d build clears in hardware instead (clear.cpp).
++  bool clearColor = true;
++  bool clearAlpha = true;
++  bool clearDepth = true;
+ };
+ 
+ constexpr uint32_t ClearPipelineConfigVersion = 3;
 diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
 --- a/aurora-main/lib/gfx/common.cpp
 +++ b/aurora-main/lib/gfx/common.cpp
@@ -3986,7 +4044,17 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
    Vec4<float> uniformSourceRect = sourceRect;
    float srcW = static_cast<float>(prevPass.targetSize.width);
    float srcH = static_cast<float>(prevPass.targetSize.height);
-@@ -757,7 +769,9 @@
+@@ -641,6 +653,9 @@
+         .depth = clearDepthValue,
+         .useScissor = !clearFullTarget,
+         .scissor = rect,
++        .clearColor = clearColor,
++        .clearAlpha = clearAlpha,
++        .clearDepth = clearDepth,
+     });
+   }
+   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_cachedViewport});
+@@ -757,7 +772,9 @@
        .targetSize = {width, height, 1},
        .msaaSamples = 1,
        .clearColorValue = {0.f, 0.f, 0.f, 0.f},
@@ -3997,7 +4065,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
        .clearColor = true,
        .clearDepth = true,
    };
-@@ -1408,10 +1422,19 @@
+@@ -1408,10 +1425,19 @@
      switch (cmd.type) {
      case CommandType::SetViewport: {
        const auto& vp = cmd.data.setViewport;
@@ -4021,7 +4089,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
        pass.SetViewport(vp.left, vp.top, vp.width, vp.height, minDepth, maxDepth);
      } break;
      case CommandType::SetScissor: {
-@@ -1439,6 +1462,7 @@
+@@ -1439,6 +1465,7 @@
          gx::render(draw.gx, pass, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride);
        } break;
        case ShaderType::Clear:
@@ -4029,7 +4097,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
          clear::render(draw.clear, pass, renderPasses[idx].targetSize, encodeState.currentPipeline);
          break;
        }
-@@ -1482,7 +1506,8 @@
+@@ -1482,7 +1509,8 @@
    return true;
  }
  
@@ -4039,7 +4107,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
    size_t padding = 0;
    if (alignment != 0) {
      const size_t remainder = length % alignment;
-@@ -1496,8 +1521,10 @@
+@@ -1496,8 +1524,10 @@
      target.append_zeroes(alignment);
    } else {
      target.append(data, length);
@@ -4051,7 +4119,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
      }
    }
    return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length + padding)};
-@@ -1524,11 +1551,22 @@
+@@ -1524,11 +1554,22 @@
  }
  Range push_verts(const uint8_t* data, size_t length) { return push(g_verts, data, length, 0); }
  Range push_indices(const uint8_t* data, size_t length) { return push(g_indices, data, length, 0); }

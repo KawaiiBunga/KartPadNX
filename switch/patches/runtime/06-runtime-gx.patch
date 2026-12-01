@@ -6921,7 +6921,7 @@ diff --git a/runtime/src/hle/gx/gx_tev.cpp b/runtime/src/hle/gx/gx_tev.cpp
 diff --git a/runtime/src/hle/gx/gx_texture.cpp b/runtime/src/hle/gx/gx_texture.cpp
 --- a/runtime/src/hle/gx/gx_texture.cpp
 +++ b/runtime/src/hle/gx/gx_texture.cpp
-@@ -1,708 +1,853 @@
+@@ -1,708 +1,855 @@
 -﻿// gx_texture.cpp - Texture Object and TLUT Functions
 -#include "gx_internal.h"
 -#include "runtime_log.h"
@@ -8369,7 +8369,9 @@ diff --git a/runtime/src/hle/gx/gx_texture.cpp b/runtime/src/hle/gx/gx_texture.c
 +        return false;
 +    }
 +    ++getter.calls;
-+    verify = mode >= 2 || getter.calls <= 256u || (getter.calls & 63u) == 0;
++    // Every 1024th after the first 256 (was 64th): each check drains the whole GX HLE queue, and no
++    // hardware or Eden log has ever recorded a mismatch (KartPad, 2026-11-30).
++    verify = mode >= 2 || getter.calls <= 256u || (getter.calls & 1023u) == 0;
 +    return true;
 +}
 +
