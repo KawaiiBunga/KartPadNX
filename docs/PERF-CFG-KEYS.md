@@ -12,7 +12,7 @@ comments) and is read once at startup. Without the file every key has its defaul
   placement, kept for A/B runs. Placement keys are documented at the top of
   `switch/src/perf_switch.cpp`.
 
-90 keys.
+92 keys.
 
 | Key | Kind | Default | Read in |
 |---|---|---|---|
@@ -54,7 +54,9 @@ comments) and is read once at startup. Without the file every key has its defaul
 | `gpu_compression` | opt | `1` | `switch/deko/aurora/dk_objects.cpp:165` |
 | `gpu_depth_compression` | opt | `1` | `switch/deko/aurora/dk_objects.cpp:166` |
 | `gpu_fence_prewait` | opt | `1` | `switch/deko/device.cpp:353` |
+| `gpu_frame_trace` | opt | `0` | `switch/deko/backend_commands.cpp` (`trace_frame`) |
 | `gpu_upload_defer` | opt | `1` | `switch/deko/backend_commands.cpp:1153` |
+| `gpu_resolve_snapshot` | opt | `0` | `build/wiicompiled-fpscr/aurora-main/lib/gfx/common.cpp` |
 | `gpu_l2_trim` | opt | `1` | `switch/deko/backend_commands.cpp:421`, `switch/deko/backend_commands.cpp:453` |
 | `gpu_timing` | opt | `0` | `switch/deko/backend_commands.cpp:486` |
 | `gpu_zcull` | opt | `0` | `switch/deko/device.cpp:684` |
