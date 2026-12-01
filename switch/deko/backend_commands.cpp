@@ -6,6 +6,8 @@
 #include "backend_internal.h"
 #include <cstdlib>
 #include <thread>
+#include "copy_fsh_dksh.h"
+#include "text_vsh_dksh.h"
 #ifdef COS_DK_DEBUG_LIB
 #include "present_vsh_dksh.h"
 #include "probe_fsh_dksh.h"
@@ -465,10 +467,32 @@ constexpr uint32_t kTimingSlots = 8, kTimingMarks = 256;  // a course load recor
 constexpr uint16_t kMarkBegin = 0xFFFF, kMarkFrame = 0xFFFE;
 struct TimingSlot {
   DkFence fence{};
-  bool pending = false;
+  bool pending = false, drawTimed = false;
   uint32_t marks = 0;
   std::array<uint16_t, kTimingMarks> label{};
 };
+// perf.cfg gpu_timing 2: one frame in kDrawPeriod also gets a full barrier and a timestamp on both sides of
+// every draw, and the 30 s report lists the costliest draws. The barriers inflate those times (rank them,
+// don't add them up), so that frame is left out of the pass totals.
+constexpr uint32_t kDrawMarks = 2048, kDrawPeriod = 120;
+struct DrawInfo {
+  uint16_t pass = 0, index = 0;  // pass: timing.ids of its label; index: draw number in the pass
+  uint32_t count = 0, instances = 0;
+  uint64_t fs = 0;
+  bool blend = false, depthWrite = false;
+};
+struct DrawTotal {
+  uint64_t ns = 0, n = 0;
+  DrawInfo d;
+};
+struct DrawTiming {
+  Block reports;
+  DkFence fence{};
+  bool active = false, pending = false;
+  std::vector<DrawInfo> info;  // info[i] owns marks 2i and 2i+1
+  std::unordered_map<uint64_t, DrawTotal> totals;
+  uint64_t frames = 0;
+} drawTiming;
 struct PassTotal {
   uint64_t ns = 0, count = 0, maxNs = 0;
 };
@@ -499,7 +523,7 @@ void timing_read(uint32_t index) {
     ++timing.dropped;
     return;
   }
-  if (s.marks < 2)
+  if (s.marks < 2 || s.drawTimed)
     return;
   const uint64_t first = timing_value(index, 0), last = timing_value(index, s.marks - 1);
   if (last <= first)
@@ -520,6 +544,18 @@ void timing_read(uint32_t index) {
     timing.passNs += b - a;
   }
 }
+// The timing id of a pass label (kMarkFrame when the table is full).
+uint16_t pass_id(const std::string &label) {
+  auto it = timing.ids.find(label);
+  if (it == timing.ids.end()) {
+    if (timing.names.size() >= kMarkFrame)
+      return kMarkFrame;
+    it = timing.ids.emplace(label, uint16_t(timing.names.size())).first;
+    timing.names.push_back(label.empty() ? "(unlabelled)" : label);
+    timing.totals.emplace_back();
+  }
+  return it->second;
+}
 // `label` null: a pass begins; otherwise the pass with that label ended.
 void timing_mark(const std::string *label, uint16_t kind = kMarkBegin) {
   if (!timing.active)
@@ -531,20 +567,38 @@ void timing_mark(const std::string *label, uint16_t kind = kMarkBegin) {
   }
   uint16_t id = kind;
   if (label) {
-    auto it = timing.ids.find(*label);
-    if (it == timing.ids.end()) {
-      if (timing.names.size() >= kMarkFrame)
-        return;
-      it = timing.ids.emplace(*label, uint16_t(timing.names.size())).first;
-      timing.names.push_back(label->empty() ? "(unlabelled)" : *label);
-      timing.totals.emplace_back();
-    }
-    id = it->second;
+    id = pass_id(*label);
+    if (id == kMarkFrame)
+      return;
   }
   s.label[s.marks] = id;
   dkCmdBufReportCounter(R.cmd, DkCounter_Timestamp,
                         timing.reports.gpu + uint64_t(timing.current * kTimingMarks + s.marks) * 16);
   ++s.marks;
+}
+bool draw_timing_enabled() {
+  static const bool on = kartpad_opt && kartpad_opt("gpu_timing", 0) >= 2;
+  return on;
+}
+void draw_mark(uint32_t mark) {
+  dkCmdBufBarrier(R.cmd, DkBarrier_Full, 0);
+  dkCmdBufReportCounter(R.cmd, DkCounter_Timestamp, drawTiming.reports.gpu + uint64_t(mark) * 16);
+}
+void draw_timing_read() {
+  auto &d = drawTiming;
+  const auto *v = reinterpret_cast<volatile const uint64_t *>(d.reports.cpu);
+  for (size_t i = 0; i < d.info.size(); ++i) {
+    const uint64_t a = v[(2 * i) * 2 + 1], b = v[(2 * i + 1) * 2 + 1];
+    if (b < a)
+      continue;
+    const DrawInfo &info = d.info[i];
+    const uint64_t key = (uint64_t(info.pass) << 48) | (uint64_t(info.index) << 32) | uint32_t(info.fs ^ (info.fs >> 32));
+    DrawTotal &t = d.totals[key];
+    t.ns += b - a;
+    ++t.n;
+    t.d = info;
+  }
+  ++d.frames;
 }
 } // namespace
 } // namespace kd
@@ -570,6 +624,29 @@ void swdk::gpu_timing_frame_start() {
   kd::timing_read(t.current);
   t.slots[t.current].marks = 0;
   t.active = true;
+  // gpu_timing 2: the per-draw frame (see kd::DrawTiming)
+  auto &d = kd::drawTiming;
+  if (d.active) {
+    dkCmdBufSignalFence(R.cmd, &d.fence, true);
+    d.active = false;
+    d.pending = true;
+  } else if (d.pending && dkFenceWait(&d.fence, 0) == DkResult_Success) {
+    kd::draw_timing_read();
+    d.pending = false;
+  }
+  t.slots[t.current].drawTimed = false;
+  if (kd::draw_timing_enabled() && !d.pending && R.frame % kd::kDrawPeriod == 0) {
+    if (!d.reports) {
+      d.reports = block_create(kd::kDrawMarks * 16, "GPU draw timing");
+      if (d.reports)
+        std::memset(d.reports.cpu, 0, d.reports.size);
+    }
+    if (d.reports) {
+      d.info.clear();
+      d.active = true;
+      t.slots[t.current].drawTimed = true;
+    }
+  }
   kd::timing_mark(nullptr, kd::kMarkFrame);
 }
 
@@ -599,6 +676,27 @@ void swdk::gpu_timing_report(double presents) {
   for (auto &p : t.totals)
     p = {};
   t.frames = t.dropped = t.overflow = t.spanNs = t.passNs = t.maxSpanNs = 0;
+  auto &d = kd::drawTiming;
+  if (d.frames == 0)
+    return;
+  std::vector<const kd::DrawTotal *> draws;
+  for (auto &[key, total] : d.totals)
+    draws.push_back(&total);
+  std::sort(draws.begin(), draws.end(), [](auto *a, auto *b) { return a->ns > b->ns; });
+  std::string list;
+  for (size_t i = 0; i < draws.size() && i < 14; ++i) {
+    const auto &x = *draws[i];
+    char item[200];
+    std::snprintf(item, sizeof item, "%s%s #%u fs=%08x %u verts%s%s%s %.2f ms", list.empty() ? "" : "; ",
+                  x.d.pass < t.names.size() ? t.names[x.d.pass].c_str() : "?", x.d.index, uint32_t(x.d.fs),
+                  x.d.count, x.d.instances > 1 ? " instanced" : "", x.d.blend ? " blend" : "",
+                  x.d.depthWrite ? " zwrite" : "", double(x.ns) / double(x.n) / 1e6);
+    list += item;
+  }
+  dklog("GPU draws (%llu sampled frames, barrier-inflated, ms per sampled frame): %s", (unsigned long long)d.frames,
+        list.c_str());
+  d.totals.clear();
+  d.frames = 0;
 }
 
 namespace kd {
@@ -706,6 +804,9 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
   ++state.draws;
   ++g_work.draws;
   auto p = state.pipeline;
+  const bool timed = drawTiming.active && drawTiming.info.size() < kDrawMarks / 2;
+  if (timed)
+    draw_mark(uint32_t(drawTiming.info.size() * 2));
   auto issue = [&] {
     if (indexed) {
       if (!state.index)
@@ -739,10 +840,161 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
   } else {
     issue();
   }
+  if (timed) {
+    draw_mark(uint32_t(drawTiming.info.size() * 2 + 1));
+    drawTiming.info.push_back({pass_id(state.passLabel), uint16_t(std::min<uint64_t>(state.draws - 1, 0xFFFF)), count,
+                               instances, p->fs.shader ? p->fs.shader->glslHash : 0,
+                               (p->color.blendEnableMask & 1) != 0, bool(p->depth.depthWriteEnable)});
+  }
 #ifdef COS_DK_DEBUG_LIB
   probe_after_draw();
 #endif
   checkpoint.finish();
+}
+
+bool trace_frame() {
+  static const int period = kartpad_opt ? kartpad_opt("gpu_frame_trace", 0) : 0;
+  return period > 0 && (R.frame + 1) % uint64_t(period) == 0;
+}
+
+// ---- copies out of hardware-compressed render targets (dk_objects.cpp make_texture, perf.cfg gpu_compression)
+// The copy engine reads compressed colour slowly (SFA-NX, same adapter: a ~2 ms gap per frame in its GPU
+// timings) and compressed depth wrongly, so these copies are draws: the texture unit decompresses as it
+// samples. Called between render passes; the next pass begin rebinds targets and resets the draw state.
+bool draw_copy(const DkImageView &sv, const DkImageView &dv, uint32_t w, uint32_t h, const DkScissor &sc,
+               int32_t dx, int32_t dy) {
+  static DkShader vs{}, fs{};
+  static int loaded = 0;
+  if (loaded == 0) {
+    loaded = code_load(vs, text_vsh_dksh, text_vsh_dksh_size, "copy vertex") &&
+                     code_load(fs, copy_fsh_dksh, copy_fsh_dksh_size, "copy fragment")
+                 ? 1
+                 : -1;
+    dklog("image copies from compressed targets: by draw %s", loaded > 0 ? "on" : "OFF (shaders failed)");
+  }
+  if (loaded < 0)
+    return false;
+  StreamAlloc u = stream_alloc(16, DK_UNIFORM_BUF_ALIGNMENT);
+  const uint32_t slot = u ? image_slot_alloc() : 0;
+  if (slot == 0)
+    return false;
+  const int32_t offset[4] = {dx, dy, 0, 0};
+  std::memcpy(u.cpu, offset, sizeof offset);
+  const DkImageView *targets[] = {&dv};
+  dkCmdBufBindRenderTargets(R.cmd, targets, 1, nullptr);
+  bind_2d_state(false);
+  const DkViewport vp = {0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f};
+  dkCmdBufSetViewports(R.cmd, 0, &vp, 1);
+  dkCmdBufSetScissors(R.cmd, 0, &sc, 1);
+  write_image_view_descriptor(slot, sv);
+  const DkResHandle handle = dkMakeTextureHandle(slot, kSamplerNearestClamp);
+  const DkShader *sh[] = {&vs, &fs};
+  code_make_visible();
+  dkCmdBufBindVtxAttribState(R.cmd, nullptr, 0);
+  dkCmdBufBindVtxBufferState(R.cmd, nullptr, 0);
+  dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, sh, 2);
+  dkCmdBufBindTextures(R.cmd, DkStage_Fragment, 0, &handle, 1);
+  dkCmdBufBindUniformBuffer(R.cmd, DkStage_Fragment, 0, u.gpu, 16);
+  ++g_work.draws;  // work: the barrier after it must not be deduplicated away
+  dkCmdBufDraw(R.cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+  image_slot_free(slot);
+  return true;
+}
+
+namespace {
+// Formats a float fragment output writes back bit-exactly from a texelFetch of the same format.
+bool float_exact(DkImageFormat f) {
+  switch (f) {
+  case DkImageFormat_RGBA8_Unorm:
+  case DkImageFormat_BGRA8_Unorm:
+  case DkImageFormat_RGB10A2_Unorm:
+  case DkImageFormat_RGB565_Unorm:
+  case DkImageFormat_RG8_Unorm:
+  case DkImageFormat_R8_Unorm:
+  case DkImageFormat_RGBA16_Float:
+  case DkImageFormat_RGBA32_Float:
+  case DkImageFormat_R32_Float:
+    return true;
+  default:
+    return false;
+  }
+}
+void log_compressed_fallback(const char *what, const Tex *st, const Tex *dt) {
+  static int logged = 0;
+  if (logged++ < 8)
+    dklog("WARNING: %s %s (%ux%u fmt %d) -> %s by the copy engine (compressed data, may be wrong)", what,
+          st ? st->label.c_str() : "?", st ? st->width : 0, st ? st->height : 0, st ? int(st->format) : 0,
+          dt ? dt->label.c_str() : "buffer");
+}
+// Scratch images for readable_copy, one per format, grown as needed. Commands run in order with full
+// barriers in between, so one image per format serves every copy of a frame.
+struct Scratch {
+  DkImage image{};
+  ImageAlloc mem;
+  uint32_t width = 0, height = 0;
+};
+std::unordered_map<int, Scratch> scratches;
+} // namespace
+
+bool readable_copy(Tex *st, const DkImageView &sv, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   DkImageView &out) {
+  if (!st || !st->hwCompression)
+    return false;
+  // Depth comes out as its float value (the depth snapshot reads R32 floats).
+  const DkImageFormat format = st->depth ? DkImageFormat_R32_Float : st->format;
+  if (st->samples != 1 || !float_exact(format)) {
+    log_compressed_fallback("readback", st, nullptr);
+    return false;
+  }
+  Scratch &s = scratches[int(format)];
+  if (s.width < w || s.height < h) {
+    const uint32_t sw = std::max(w, s.width), sh = std::max(h, s.height);
+    if (s.mem.block)
+      image_free_later(s.mem);
+    s = {};
+    DkImageLayoutMaker m;
+    dkImageLayoutMakerDefaults(&m, R.device);
+    m.type = DkImageType_2D;
+    m.format = format;
+    m.dimensions[0] = sw;
+    m.dimensions[1] = sh;
+    m.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+    image_tile_size_fix(m, sh);
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &m);
+    s.mem = image_alloc(uint32_t(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout));
+    if (!s.mem.block)
+      return false;
+    dkImageInitialize(&s.image, &layout, s.mem.block, s.mem.offset);
+    s.width = sw;
+    s.height = sh;
+    dklog("readback scratch: %ux%u format %d for copies out of compressed targets", sw, sh, int(format));
+  }
+  DkImageView target;
+  dkImageViewDefaults(&target, &s.image);
+  if (!draw_copy(sv, target, s.width, s.height, DkScissor{0, 0, w, h}, int32_t(x), int32_t(y)))
+    return false;
+  barrier();
+  dkImageViewDefaults(&out, &s.image);
+  return true;
+}
+
+// Image -> image out of a compressed source, as a draw. Needs a drawable destination of the same format.
+bool copy_by_draw(Tex *st, Tex *dt, const WGPUTexelCopyTextureInfo &s, const WGPUTexelCopyTextureInfo &d,
+                  const WGPUExtent3D &n, const DkImageView &sv, const DkImageView &dv) {
+  if (!st || !st->hwCompression)
+    return false;
+  if (!dt || !dt->valid || !dt->drawable || st->depth || dt->depth || st->format != dt->format ||
+      !float_exact(st->format) || st->samples != 1 || dt->samples != 1 || st->layers != 1 || dt->layers != 1 ||
+      n.depthOrArrayLayers != 1 || s.origin.z != 0 || d.origin.z != 0) {
+    log_compressed_fallback("image copy", st, dt);
+    return false;
+  }
+  const uint32_t w = std::max(1u, dt->width >> d.mipLevel), h = std::max(1u, dt->height >> d.mipLevel);
+  if (d.origin.x + n.width > w || d.origin.y + n.height > h)
+    return false;
+  return draw_copy(sv, dv, w, h, DkScissor{d.origin.x, d.origin.y, n.width, n.height},
+                   int32_t(s.origin.x) - int32_t(d.origin.x), int32_t(s.origin.y) - int32_t(d.origin.y));
 }
 } // namespace kd
 
@@ -828,16 +1080,23 @@ __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
   bool clearDepth =
       desc->depthStencilAttachment && desc->depthStencilAttachment->depthLoadOp == WGPULoadOp_Clear;
   float z = desc->depthStencilAttachment ? desc->depthStencilAttachment->depthClearValue : 1;
-  kd::record(e, [view, depth, color, clear, clearDepth, z] {
+  kd::record(e, [view, depth, color, clear, clearDepth, z, label = kd::passes[p].label] {
     kd::GpuCheckpoint checkpoint("begin render pass");
     kd::open();
-    kd::barrier();
+    kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u);  // perf.cfg gpu_zcull: device.cpp
     kd::timing_mark(nullptr);
     kd::state = {};
+    if (kd::draw_timing_enabled())
+      kd::state.passLabel = label;
     auto *v = kd::find_view(view.Get());
     auto *d = depth ? kd::find_view(depth.Get()) : nullptr;
     if (!v || !v->tex->valid)
       swdk::fatal("Invalid native render target");
+    if (kd::trace_frame())
+      swdk::dklog("trace: frame %llu pass %s -> %s %ux%u%s, depth %s, clear colour %d depth %d",
+                  (unsigned long long)swdk::R.frame + 1, label.c_str(), v->tex->label.c_str(),
+                  v->tex->width >> v->baseMip, v->tex->height >> v->baseMip, v->tex->hwCompression ? " (c)" : "",
+                  d ? d->tex->label.c_str() : "none", int(clear), int(clearDepth && d));
     const DkImageView *targets[] = {&v->view};
     ++swdk::g_work.passes;
     swdk::g_work.passPixels += uint64_t(v->tex->width >> v->baseMip) * (v->tex->height >> v->baseMip);
@@ -848,12 +1107,18 @@ __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
     kd::state.viewport = {
         0, 0, float(v->tex->width >> v->baseMip), float(v->tex->height >> v->baseMip), 0, 1};
     kd::state.scissor = {0, 0, v->tex->width >> v->baseMip, v->tex->height >> v->baseMip};
+    const uint64_t pixels = uint64_t(v->tex->width >> v->baseMip) * (v->tex->height >> v->baseMip);
     if (clear) {
       const float c[] = {float(color.r), float(color.g), float(color.b), float(color.a)};
       dkCmdBufClearColor(swdk::R.cmd, 0, DkColorMask_RGBA, c);
+      ++swdk::g_work.clears;
+      swdk::g_work.clearPixels += pixels;
     }
-    if (clearDepth && d)
+    if (clearDepth && d) {
       dkCmdBufClearDepthStencil(swdk::R.cmd, true, z, 0, 0);
+      ++swdk::g_work.clears;
+      swdk::g_work.clearPixels += pixels;
+    }
     checkpoint.finish(true);
   });
   return p;
@@ -867,6 +1132,8 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
     kd::GpuCheckpoint checkpoint("end render pass");
     kd::barrier();
     kd::timing_mark(&label);
+    if (kd::trace_frame())
+      swdk::dklog("trace:   %s end: %llu draws", label.c_str(), (unsigned long long)kd::state.draws);
     if (swdk::capture_frame()) {
       auto *v = kd::find_view(target.Get());
       if (v && v->tex->valid) {
@@ -1023,6 +1290,19 @@ void __wrap_wgpuCommandEncoderCopyTextureToTexture(WGPUCommandEncoder e,
     kd::gpu_operation_image_copy(*st, *dt, s, d);
 #endif
     auto sv = kd::level_view(st, s.mipLevel), dv = kd::level_view(dt, d.mipLevel);
+    if (kd::trace_frame())
+      swdk::dklog("trace: copy %s (%u,%u) -> %s %ux%u (%u,%u) size %ux%u%s", st->label.c_str(), s.origin.x,
+                  s.origin.y, dt->label.c_str(), dt->width, dt->height, d.origin.x, d.origin.y, n.width, n.height,
+                  st->hwCompression ? " by draw" : "");
+    if (kd::copy_by_draw(st, dt, s, d, n, sv, dv)) {
+      ++swdk::g_work.texToTex;
+      swdk::g_work.texToTexPixels += uint64_t(n.width) * n.height;
+      kd::barrier();
+      checkpoint.finish(true);
+      return;
+    }
+    if (dt && dt->hwCompression)
+      kd::log_compressed_fallback("image copy into", st, dt);
     auto sx = s.origin.x, sy = s.origin.y, dx = d.origin.x, dy = d.origin.y, w = n.width,
          h = n.height;
     if (st->compressed) {
@@ -1096,6 +1376,12 @@ void __wrap_wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder e,
         layout.rowsPerImage == WGPU_COPY_STRIDE_UNDEFINED ? n.height : layout.rowsPerImage;
     DkCopyBuf b{d->mem.gpu + layout.offset, row, row * rows};
     DkImageRect r{s.origin.x, s.origin.y, s.origin.z, n.width, n.height, n.depthOrArrayLayers};
+    DkImageView readable;
+    if (st->hwCompression && n.depthOrArrayLayers == 1 && s.origin.z == 0 &&
+        kd::readable_copy(st, sv, s.origin.x, s.origin.y, n.width, n.height, readable)) {
+      sv = readable;
+      r.x = r.y = 0;
+    }
     ++swdk::g_work.texToBuf;
     dkCmdBufCopyImageToBuffer(swdk::R.cmd, &sv, &r, &b, 0);
     kd::barrier(DkInvalidateFlags_Shader);

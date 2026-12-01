@@ -83,6 +83,17 @@ struct GpuCheckpoint {
 void barrier(uint32_t extraInvalidations = 0);
 // Records the texture uploads QueueWriteTexture deferred while no frame was open (backend_commands.cpp).
 void flush_deferred_uploads();
+// Copies out of hardware-compressed render targets (backend_commands.cpp). draw_copy draws `sv` into
+// `dv` (w x h): destination pixel p inside `sc` gets source texel p + (dx, dy), unfiltered.
+// readable_copy draws `st`'s texels (x, y, w, h) into an uncompressed scratch image at its origin and
+// returns its view, for the copy engine (image -> buffer); false when `st` is not compressed.
+bool draw_copy(const DkImageView &sv, const DkImageView &dv, uint32_t w, uint32_t h, const DkScissor &sc,
+               int32_t dx, int32_t dy);
+bool readable_copy(Tex *st, const DkImageView &sv, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   DkImageView &out);
+// perf.cfg gpu_frame_trace N (default 0): one frame in N logs its render passes and copies ("[dk] trace:"
+// lines), to tell what the GPU timing's "Render pass N" labels hold.
+bool trace_frame();
 inline void open() {
   if (!R.frameOpen) {
     frame_open();
@@ -220,6 +231,7 @@ struct State {
   wgpu::TextureView target, depthTarget;
   DkViewport viewport{};
   DkScissor scissor{};
+  std::string passLabel;  // perf.cfg gpu_timing 2: the per-draw report names the pass
 };
 extern State state;
 template <class F> void record(WGPUCommandEncoder e, F &&f) {

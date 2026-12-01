@@ -106,16 +106,18 @@ Input settings live in `sdmc:/switch/kartpad/controls.cfg`, edited from the port
 |---|---|
 | `p<N>.<style>.<input> = <button>` | player N's physical input sends that Classic Controller button (`none`, `a`, `b`, `x`, `y`, `l`, `r`, `zl`, `zr`, `plus`, `minus`, `up`, `down`, `left`, `right`). Styles: `pro`, `pair`, `sideways` (one Joy-Con), `handheld` |
 | `p<N>.<style>.steer = right` | steer with the right stick (not for `sideways`) |
-| `p<N>.sideways.motion = on` | motion controls for player N's lone Joy-Con (port menu: "Motion controls"). Off by default |
+| `p<N>.motion = on` | motion controls for player N, whatever controller they hold. Off by default. (`p<N>.sideways.motion = on` from the first builds is read the same way) |
 
-With motion controls on, a lone sideways Joy-Con reaches the game as a sideways Wii Remote
-(`WPADProbe` reports a core remote, `KPADRead` a core `KPADStatus` with the Joy-Con's
-accelerometer from `hidGetSixAxisSensorStates`), so the game's own Wii Wheel code steers by tilt
-and does tricks and wheelies on a shake. The button mapping still applies: each Classic button
-becomes the Wii Remote button with the same race use (A → 2 accelerate, B → 1 brake, R → B drift,
-L → +Control Pad items, X/ZR → A look behind, +/−), the D-pad buttons (the stick press by default)
-send a shake, and the stick is the +Control Pad (menus; items in a race). There is no tilt deadzone
-or sensitivity setting: the game applies its own Wii Wheel curve to the accelerometer.
+With motion controls on, the player's controller (Pro Controller, Joy-Con pair, handheld, or one
+Joy-Con sideways) reaches the game as a sideways Wii Remote (`WPADProbe` reports a core remote,
+`KPADRead` a core `KPADStatus` with the controller's accelerometer from
+`hidGetSixAxisSensorStates`; a Joy-Con pair uses its right Joy-Con). Tilting the controller like a
+wheel steers through the game's own Wii Wheel code, which also does tricks and wheelies on a
+shake. The button mapping still applies: each Classic button becomes the Wii Remote button with
+the same race use (A → 2 accelerate, B → 1 brake, R → B drift, L → +Control Pad items, X/ZR → A
+look behind, +/−), the D-pad buttons (on one Joy-Con, the stick press) send a shake, and the stick
+is the +Control Pad (menus; items in a race). There is no tilt deadzone or sensitivity setting:
+the game applies its own Wii Wheel curve to the accelerometer.
 
 ## Graphics
 

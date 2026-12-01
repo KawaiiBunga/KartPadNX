@@ -7,6 +7,8 @@
 #define COS_SWITCH_DATA_DIR "sdmc:/switch/kartpad"
 #endif
 
+extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
+
 namespace swdk {
 // A cache miss can crash before the successful-stage journal is written. Keep
 // its exact input before entering Tint. Each compiling thread has its own pair of
@@ -17,6 +19,10 @@ public:
     ShaderCompileTrace(const std::string& key, unsigned stage, const std::string& source,
                        std::string directory = COS_SWITCH_DATA_DIR "/Cache/deko")
         : key_(key), directory_(std::move(directory)), stage_(stage), bytes_(source.size()) {
+        // perf.cfg `shader_trace 1`. Off by default: ~24 SD-card operations per cache-miss stage
+        // lengthen the cold-shader stalls at a new course's start on hardware.
+        static const bool on = kartpad_opt && kartpad_opt("shader_trace", 0) != 0;
+        if (!on) return;
         static std::atomic<int> threads{0};
         thread_local const int thread = threads.fetch_add(1, std::memory_order_relaxed);
         name_ = directory_ + "/tint-request-" + std::to_string(thread);

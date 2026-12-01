@@ -5635,7 +5635,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 --- a/runtime/src/settings_overlay.cpp
 +++ b/runtime/src/settings_overlay.cpp
-@@ -1,990 +1,1400 @@
+@@ -1,990 +1,1972 @@
 -#include "settings_overlay.h"
 -#include "wup028_adapter.h"
 -#include "audio_backend.h"
@@ -5724,6 +5724,11 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +#if defined(__SWITCH__)
 +#include "prof_control.h"
 +#include "kartpad_mobile_runtime_host.h"  // switch/src/input_switch.cpp: controllers and their mapping
++#include "memory_access.h"
++#include "kartpad/android/gamepad_contract.h"  // the Classic Controller button bits
++#include <cstdio>
++#include <functional>
++#include <vector>
 +#endif
 +
 +#include <imgui.h>
@@ -5772,6 +5777,19 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +extern "C" int g_gxFrameCount;
 +extern bool g_force30Fps;
 +extern "C" void kartpad_set_cpu_boost(int on) __attribute__((weak));  // switch/src/perf_switch.cpp
++
++#if defined(__SWITCH__)
++extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));  // perf.cfg
++// libnx's pl service (switch/services/pl.h); <switch.h> itself clashes with the Dolphin SDK types.
++extern "C" {
++struct KartPadPlFontData {
++    uint32_t type, offset, size;
++    void* address;
++};
++uint32_t plInitialize(int serviceType);
++uint32_t plGetSharedFontByType(KartPadPlFontData* font, int sharedFontType);
++}
++#endif
 +
 +// Defined in runtime/src/hle/audio/ax_mix.cpp. That header is private to the HLE
 +// directory and is not on this target's include path.
@@ -7731,6 +7749,546 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +    ImGui::End();
 +}
 +
++// ---- Settings inside the game's own menus ---------------------------------------------------
++// The game's main menu and race pause menus get a "Settings" button (- or a tap opens it). Its page
++// is drawn here in the style of the game's menus; nothing of the game's is loaded or shipped. Which
++// menu is up comes from the game's UI state, as Pulsar's headers document it (PAL main.dol, the same
++// for Retro Rewind): SectionMgr::sInstance -> curSection (+0x0) -> activePages[11] (+0x354) and
++// layerCount (+0x37C); a Page (vtable at +0x0) holds its PageId at +0x4 and its state at +0x8 (4 = active).
++constexpr uint32_t kSectionMgr = 0x809C1E38u;
++constexpr uint32_t kActivePages = 0x354u;
++constexpr uint32_t kLayerCount = 0x37Cu;
++constexpr uint32_t kPageId = 0x4u;
++constexpr uint32_t kPageState = 0x8u;
++constexpr uint32_t kPageActive = 4u;
++constexpr uint32_t kMainMenuPage = 0x5Au;
++// GP, VS (1-4 players), TT, battle, tournament, ghost race, ghost replay, GP replay, TT replay.
++constexpr std::array<uint32_t, 9> kPausePages = {0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1F, 0x38, 0x39};
++
++enum class GameMenu { None, Main, Pause };
++
++bool GuestPointer(uint32_t address, uint32_t& value) {
++    return MemoryInline::TryReadGuestScalar(address, value) && value >= 0x80000000u && value < 0x94000000u;
++}
++
++// The game's top UI page while it is fully shown (not entering or leaving). Every change of the
++// page stack is logged, so a mod's own menus can be matched from a runtime log.
++GameMenu ReadGameMenu() {
++    std::array<uint32_t, 11> ids{};
++    uint32_t manager = 0, section = 0, layers = 0, topState = 0;
++    if (!GuestPointer(kSectionMgr, manager) || !GuestPointer(manager, section) ||
++        !MemoryInline::TryReadGuestScalar(section + kLayerCount, layers) || layers > ids.size()) {
++        layers = 0;
++    }
++    for (uint32_t i = 0; i < layers; ++i) {
++        uint32_t page = 0;
++        if (!GuestPointer(section + kActivePages + 4 * i, page) || !MemoryInline::TryReadGuestScalar(page + kPageId, ids[i]) ||
++            (i + 1 == layers && !MemoryInline::TryReadGuestScalar(page + kPageState, topState))) {
++            layers = 0;
++        }
++    }
++    static std::array<uint32_t, 11> lastIds{};
++    static uint32_t lastLayers = UINT32_MAX;
++    if (layers != lastLayers || ids != lastIds) {
++        lastLayers = layers;
++        lastIds = ids;
++        char text[11 * 4 + 1] = "";
++        for (uint32_t i = 0; i < layers; ++i) std::snprintf(text + 3 * i, 4, " %02x", ids[i] & 0xFF);
++        RT_LOGF(RT_TAG_CONFIG, "[menu] game UI pages:%s\n", layers ? text : " none");
++    }
++    if (layers == 0 || topState != kPageActive) return GameMenu::None;
++    const uint32_t top = ids[layers - 1];
++    if (top == kMainMenuPage) return GameMenu::Main;
++    return std::find(kPausePages.begin(), kPausePages.end(), top) != kPausePages.end() ? GameMenu::Pause
++                                                                                       : GameMenu::None;
++}
++
++// The console's own UI font (the shared "Standard" font), so the page reads like a console menu
++// rather than ImGui's debug font. nullptr: ImGui's font, scaled.
++ImFont* g_uiFont = nullptr;
++
++void LoadUiFont() {
++    ImGuiIO& io = ImGui::GetIO();
++    if (g_uiFont != nullptr || io.Fonts->Locked) return;
++    if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();  // stays the default for the other overlays
++    KartPadPlFontData font{};
++    if (plInitialize(0 /* PlServiceType_User */) != 0 || plGetSharedFontByType(&font, 0 /* Standard */) != 0 ||
++        font.address == nullptr || font.size == 0) {
++        RT_LOGF(RT_TAG_CONFIG, "[menu] no shared system font; settings use ImGui's font\n");
++        return;
++    }
++    ImFontConfig config;
++    config.FontDataOwnedByAtlas = false;  // pl's shared memory
++    config.OversampleH = 2;
++    g_uiFont = io.Fonts->AddFontFromMemoryTTF(font.address, static_cast<int>(font.size), 48.0f, &config);
++}
++
++ImFont* UiFont() { return g_uiFont != nullptr ? g_uiFont : ImGui::GetFont(); }
++
++ImVec2 UiTextSize(float px, const char* text) { return UiFont()->CalcTextSizeA(px, FLT_MAX, 0.0f, text); }
++
++// Slightly bold text (the game's menus use a heavy face), with an optional outline.
++void UiText(ImDrawList* dl, float px, ImVec2 pos, ImU32 color, const char* text, ImU32 outline = 0,
++            float wrap = 0.0f) {
++    if (outline != 0) {
++        const float o = std::max(1.0f, px * 0.06f);
++        for (const ImVec2 d : {ImVec2(-o, 0), ImVec2(o, 0), ImVec2(0, -o), ImVec2(0, o)}) {
++            dl->AddText(UiFont(), px, ImVec2(pos.x + d.x, pos.y + d.y), outline, text, nullptr, wrap);
++        }
++    }
++    dl->AddText(UiFont(), px, pos, color, text, nullptr, wrap);
++    dl->AddText(UiFont(), px, ImVec2(pos.x + px * 0.03f, pos.y), color, text, nullptr, wrap);
++}
++
++bool Inside(ImVec2 p, ImVec2 a, ImVec2 b) { return p.x >= a.x && p.x < b.x && p.y >= a.y && p.y < b.y; }
++
++bool Tapped(ImVec2 a, ImVec2 b) { return ImGui::IsMouseClicked(0) && Inside(ImGui::GetIO().MousePos, a, b); }
++
++// A controller button as the game draws it in hints: a dark disc with the button's name.
++void ButtonGlyph(ImDrawList* dl, ImVec2 center, float radius, const char* name) {
++    dl->AddCircleFilled(center, radius, IM_COL32(78, 78, 78, 255), 24);
++    const float px = radius * 1.5f;
++    const ImVec2 size = UiTextSize(px, name);
++    dl->AddText(UiFont(), px, ImVec2(center.x - size.x * 0.5f, center.y - size.y * 0.52f), IM_COL32_WHITE, name);
++}
++
++// The game's "Back" button look: a white, two-tone pill with a grey rim.
++void Pill(ImDrawList* dl, ImVec2 a, ImVec2 b, const char* button, const char* label, float s) {
++    const float h = b.y - a.y, r = h * 0.5f;
++    dl->AddRectFilled(ImVec2(a.x + 2 * s, a.y + 4 * s), ImVec2(b.x + 2 * s, b.y + 4 * s), IM_COL32(0, 0, 0, 60), r);
++    dl->AddRectFilled(a, b, IM_COL32(214, 214, 214, 255), r);
++    dl->AddRectFilled(a, ImVec2(b.x, a.y + h * 0.5f), IM_COL32(252, 252, 252, 255), r, ImDrawFlags_RoundCornersTop);
++    dl->AddRect(a, b, IM_COL32(112, 112, 112, 255), r, 0, 3.0f * s);
++    ButtonGlyph(dl, ImVec2(a.x + r + 6 * s, a.y + r), r * 0.62f, button);
++    const float px = h * 0.6f;
++    UiText(dl, px, ImVec2(a.x + h + 14 * s, a.y + (h - UiTextSize(px, label).y) * 0.5f), IM_COL32(84, 84, 84, 255), label);
++}
++
++struct MenuRow {
++    std::string label, value, help;  // no value: an action, run with A
++    std::function<void(int)> change;  // -1 left, +1 right, 0 A
++};
++
++enum MenuTab { kTabDisplay, kTabAudio, kTabControls, kTabSystem, kTabCount };
++constexpr std::array<const char*, kTabCount> kTabNames = {"Display", "Audio", "Controls", "System"};
++
++bool g_menuOpen = false;
++bool g_menuHoldBlock = false;  // closed, but the game keeps no input until every button is released
++int g_menuTab = kTabDisplay;
++int g_menuRow = 0;
++int g_menuFirstRow = 0;
++std::string g_menuNote;  // what the last action did, shown instead of the row's help
++
++int Cycle(int index, int delta, int count) { return ((index + (delta == 0 ? 1 : delta)) % count + count) % count; }
++
++const char* OnOff(bool on) { return on ? "On" : "Off"; }
++
++struct ScaleChoice {
++    float scale;
++    const char* label;
++};
++// What the Switch's GPU can carry; Config.toml can still ask for more.
++constexpr std::array<ScaleChoice, 5> kScaleChoices = {{
++    {0.0f, "Auto (screen size)"}, {1.0f, "Native (1x)"}, {1.5f, "1.5x"}, {2.0f, "2x"}, {3.0f, "3x"},
++}};
++
++void DisplayRows(std::vector<MenuRow>& rows) {
++    int scale = -1;
++    for (size_t i = 0; i < kScaleChoices.size(); ++i) {
++        if (std::fabs(kScaleChoices[i].scale - g_resolutionScale) < 0.001f) scale = static_cast<int>(i);
++    }
++    char custom[32];
++    std::snprintf(custom, sizeof(custom), "%gx", g_resolutionScale);
++    rows.push_back({"Resolution", scale >= 0 ? kScaleChoices[scale].label : custom,
++                    "How sharp the game is drawn. Higher looks better but can lower the frame rate. Applies now.",
++                    [scale](int d) {
++                        const int count = static_cast<int>(kScaleChoices.size());
++                        SetResolutionScale(kScaleChoices[Cycle(std::max(scale, 0), d, count)].scale);
++                    }});
++    rows.push_back({"Frame rate", ::g_force30Fps ? "30 FPS" : "60 FPS",
++                    "30 FPS keeps a steady pace where 60 cannot hold. Applies now.", [](int) {
++                        ::g_force30Fps = !::g_force30Fps;
++                        RuntimeConfigFile::Mutable().lock30fps = ::g_force30Fps;
++                        RuntimeConfigFile::WriteSetting("video", "lock_30fps", ::g_force30Fps ? "true" : "false");
++                    }});
++    rows.push_back({"Show FPS", OnOff(g_showFps), "A frame-rate counter in the top right corner. Applies now.", [](int) {
++                        g_showFps = !g_showFps;
++                        RuntimeConfigFile::SetShowFps(g_showFps);
++                    }});
++    const bool bloom = (g_disabledPostProcessingPaths & 0x10u) == 0;
++    rows.push_back({"Bloom", OnOff(bloom), "The soft glow around bright light. Applies from the next course or menu.",
++                    [](int) {
++                        g_disabledPostProcessingPaths ^= 0x10u;
++                        RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
++                        RuntimeConfigFile::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
++                    }});
++    rows.push_back({"Image", g_disableCopyFilter ? "Sharp" : "Soft (like the Wii)",
++                    "Soft keeps the Wii's slight blur on the picture. Applies now.", [](int) {
++                        g_disableCopyFilter = !g_disableCopyFilter;
++                        aurora_set_disable_copy_filter(g_disableCopyFilter);
++                        RuntimeConfigFile::SetDisableCopyFilter(g_disableCopyFilter);
++                    }});
++    rows.push_back({"New effects", g_skipUnreadyPipelines ? "Skip until ready" : "Wait for them",
++                    "The first time an effect appears it is prepared. Skip it: no stutter, but it may pop in. "
++                    "Wait: it shows at once, with a short freeze. Applies now.",
++                    [](int) {
++                        g_skipUnreadyPipelines = !g_skipUnreadyPipelines;
++                        aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
++                        RuntimeConfigFile::SetSkipUnreadyPipelines(g_skipUnreadyPipelines);
++                    }});
++    rows.push_back({"CPU boost", OnOff(g_cpuBoost),
++                    "Runs the CPU at 1785 MHz for a steadier frame rate. Uses more battery. Applies now.", [](int) {
++                        g_cpuBoost = !g_cpuBoost;
++                        RuntimeConfigFile::SetCpuBoost(g_cpuBoost);
++                        if (kartpad_set_cpu_boost) kartpad_set_cpu_boost(g_cpuBoost ? 1 : 0);
++                    }});
++}
++
++void VolumeRow(std::vector<MenuRow>& rows, const char* label, int& percent, void (*apply)(float),
++               bool (*save)(float)) {
++    rows.push_back({label, std::to_string(percent) + "%", "Left and right change it in steps of 10%. Applies now.",
++                    [&percent, apply, save](int d) {
++                        percent = d == 0 ? (percent + 10) % 110 : std::clamp(percent + 10 * d, 0, 100);
++                        apply(static_cast<float>(percent) / 100.0f);
++                        save(static_cast<float>(percent) / 100.0f);
++                    }});
++}
++
++void AudioRows(std::vector<MenuRow>& rows) {
++    VolumeRow(rows, "Volume", g_audioVolumePercent, [](float v) { AudioBackend::Instance().SetMasterVolume(v); },
++              RuntimeConfigFile::SetAudioVolume);
++    VolumeRow(rows, "Music", g_musicVolumePercent, MusicAttenuation::SetMusicVolume, RuntimeConfigFile::SetMusicVolume);
++    VolumeRow(rows, "Sound effects", g_soundEffectsVolumePercent, MusicAttenuation::SetSoundEffectsVolume,
++              RuntimeConfigFile::SetSoundEffectsVolume);
++    VolumeRow(rows, "Voices", g_voicesVolumePercent, MusicAttenuation::SetVoicesVolume, RuntimeConfigFile::SetVoicesVolume);
++    VolumeRow(rows, "Menu sounds", g_uiVolumePercent, MusicAttenuation::SetUiVolume, RuntimeConfigFile::SetUiVolume);
++    rows.push_back({"Mute", OnOff(g_audioMuted), "Silences the game. Applies now.", [](int) {
++                        g_audioMuted = !g_audioMuted;
++                        AudioBackend::Instance().SetMuted(g_audioMuted);
++                        RuntimeConfigFile::SetAudioMuted(g_audioMuted);
++                    }});
++}
++
++// The same mapping the developer menu edits (input_switch.cpp, saved to controls.cfg), for the
++// controller each player holds now.
++void ControlsRows(std::vector<MenuRow>& rows) {
++    rows.push_back({"Controllers", "",
++                    "Opens the console's controller screen: pair controllers and pick players 1-4 (Pro Controller, "
++                    "Joy-Con pair, or one Joy-Con held sideways).",
++                    [](int d) {
++                        if (d == 0) KartPadShowControllerApplet();
++                    }});
++    const unsigned player = static_cast<unsigned>(g_switchMappingPlayer);
++    const int style = KartPadInputPlayerStyle(player);
++    const char* controller = KartPadInputPlayerController(player);
++    rows.push_back({"Player", "Player " + std::to_string(player + 1) + ": " + (controller ? controller : "none"),
++                    "Whose controls the rows below change.", [](int d) {
++                        g_switchMappingPlayer = Cycle(g_switchMappingPlayer, d, 4);
++                        g_switchControllerStatus.clear();
++                    }});
++    if (style < 0) return;
++    if (style == KARTPAD_INPUT_JOYCON_PAIR || style == KARTPAD_INPUT_JOYCON_SIDEWAYS) {
++        const bool pair = style == KARTPAD_INPUT_JOYCON_PAIR;
++        rows.push_back({pair ? "Split Joy-Cons" : "Join Joy-Cons", "",
++                        pair ? "Gives the right Joy-Con to the next free player; each is then held sideways."
++                             : "Joins this Joy-Con with another player's matching one into a pair.",
++                        [player, pair](int d) {
++                            if (d != 0) return;
++                            const int other = pair ? KartPadInputSplitJoyCons(player) : KartPadInputJoinJoyCons(player);
++                            const std::string who = "player " + std::to_string(other + 1);
++                            if (other < 0) {
++                                g_menuNote = pair ? "Could not split the pair (are all four players taken?)"
++                                                  : "No other player holds the matching Joy-Con.";
++                            } else {
++                                g_menuNote = pair ? "The right Joy-Con is now " + who + "'s." : "Joined with " + who + "'s Joy-Con.";
++                            }
++                        }});
++    }
++    // Motion controls work with every controller: the game then gets a Wii Wheel (a sideways Wii Remote).
++    const bool motion = KartPadInputGetMotion(player) != 0;
++    rows.push_back({"Tilt steering (Wii Wheel)", OnOff(motion),
++                    "Steer by turning the controller like a Wii Wheel, shake it for tricks. A accelerates. "
++                    "Applies now.",
++                    [player, motion](int) { KartPadInputSetMotion(player, motion ? 0 : 1); }});
++    const int steer = KartPadInputGetSteeringStick(player, style);
++    if (!motion && steer >= 0) {
++        rows.push_back({"Steer with", steer == 0 ? "Left stick" : "Right stick", "Which stick steers. Applies now.",
++                        [player, style, steer](int) { KartPadInputSetSteeringStick(player, style, steer == 0 ? 1 : 0); }});
++    }
++    for (int source = 0; source < KartPadInputSourceCount(style); ++source) {
++        rows.push_back({KartPadInputSourceName(style, source), SwitchTargetLabel(KartPadInputGetTarget(player, style, source)),
++                        "The game button this button presses. Saved for this kind of controller.",
++                        [player, style, source](int d) {
++                            KartPadInputSetTarget(player, style, source,
++                                                  Cycle(KartPadInputGetTarget(player, style, source), d,
++                                                        KartPadInputTargetCount()));
++                        }});
++    }
++    rows.push_back({"Default buttons", "", "Puts this controller's buttons back as they came.", [player, style](int d) {
++                        if (d != 0) return;
++                        KartPadInputResetMapping(player, style);
++                        g_menuNote = "Buttons reset.";
++                    }});
++    rows.push_back({"Use for all players", "", "Gives every player these buttons for this kind of controller.",
++                    [player, style](int d) {
++                        if (d != 0) return;
++                        KartPadInputCopyMappingToAllPlayers(player, style);
++                        g_menuNote = "Every player now has these buttons.";
++                    }});
++}
++
++void SystemRows(std::vector<MenuRow>& rows) {
++    if (kartpad_has_return_path && kartpad_has_return_path()) {
++        rows.push_back({"Quit to launcher", "", "Leaves the game for the MKW Launcher. Unsaved progress is lost.",
++                        [](int d) {
++                            if (d == 0) ExitForAuroraWindowClose();
++                        }});
++    }
++    const char* stamp = (&kartpad_build_stamp[0] != nullptr) ? kartpad_build_stamp : "unknown";
++    const char* variant = (kartpad_get_variant != nullptr) ? kartpad_get_variant() : "Vanilla";
++    rows.push_back({"Version", std::string(variant) + "  " + stamp, "Settings are saved on the SD card in "
++                    "switch/kartpad (Config.toml, controls.cfg).", [](int) {}});
++}
++
++std::vector<MenuRow> MenuRows() {
++    std::vector<MenuRow> rows;
++    switch (g_menuTab) {
++    case kTabDisplay: DisplayRows(rows); break;
++    case kTabAudio: AudioRows(rows); break;
++    case kTabControls: ControlsRows(rows); break;
++    default: SystemRows(rows); break;
++    }
++    return rows;
++}
++
++enum MenuAction : uint32_t {
++    kActUp = 1, kActDown = 2, kActLeft = 4, kActRight = 8, kActConfirm = 16, kActBack = 32, kActMinus = 64,
++    kActPrevTab = 128, kActNextTab = 256,
++};
++constexpr uint32_t kActDirections = kActUp | kActDown | kActLeft | kActRight;
++
++// What any of the four players holds, read as the game reads it (input_switch.cpp: every controller
++// style, the player's own button mapping), so A confirms and B backs out on every controller. SDL's
++// face-button layout differs between ports, and ImGui only hears the first controller.
++uint32_t HeldMenuActions() {
++    namespace cc = kartpad::android;
++    uint32_t held = 0;
++    for (unsigned player = 0; player < 4; ++player) {
++        KartPadMobileClassicInputSnapshot in{};
++        if (!KartPadMobileReadClassicInputForPlayer(player, &in) || in.connected == 0) continue;
++        const auto map = [&](uint32_t bits, uint32_t action) { held |= (in.buttons & bits) != 0 ? action : 0; };
++        if (in.remote != 0) {
++            // Motion controls: a sideways Wii Remote. 2 confirms, 1 backs out, the +Control Pad is turned
++            // a quarter (input_switch.cpp RemoteDpad), B (from R) changes the tab.
++            map(0x0002, kActUp), map(0x0001, kActDown), map(0x0008, kActLeft), map(0x0004, kActRight);
++            map(0x0100, kActConfirm), map(0x0200, kActBack), map(0x1000, kActMinus), map(0x0400, kActNextTab);
++            continue;
++        }
++        map(cc::kClassicUp, kActUp), map(cc::kClassicDown, kActDown), map(cc::kClassicLeft, kActLeft);
++        map(cc::kClassicRight, kActRight), map(cc::kClassicA, kActConfirm), map(cc::kClassicB, kActBack);
++        map(cc::kClassicMinus, kActMinus), map(cc::kClassicL | cc::kClassicZl, kActPrevTab);
++        map(cc::kClassicR | cc::kClassicZr, kActNextTab);
++        held |= (in.leftStickY > 0.6f ? kActUp : 0) | (in.leftStickY < -0.6f ? kActDown : 0) |
++                (in.leftStickX < -0.6f ? kActLeft : 0) | (in.leftStickX > 0.6f ? kActRight : 0);
++    }
++    return held;
++}
++
++// Newly pressed actions; a held direction repeats like a menu cursor. Called once per frame.
++uint32_t PressedMenuActions() {
++    static uint32_t last = 0;
++    static Clock::time_point repeatAt{};
++    const uint32_t held = HeldMenuActions();
++    uint32_t pressed = held & ~last;
++    const auto now = Clock::now();
++    if ((pressed & kActDirections) != 0) {
++        repeatAt = now + std::chrono::milliseconds(400);
++    } else if ((held & kActDirections) != 0 && now >= repeatAt) {
++        pressed |= held & kActDirections;
++        repeatAt = now + std::chrono::milliseconds(110);
++    }
++    last = held;
++    return pressed;
++}
++
++void CloseSettingsPage() {
++    g_menuOpen = false;
++    g_menuHoldBlock = true;
++}
++
++void DrawSettingsPage(ImDrawList* dl, float W, float H, float s, uint32_t pressed) {
++    // Input first, so this frame already draws its result.
++    std::vector<MenuRow> rows = MenuRows();
++    const int rowsBefore = static_cast<int>(rows.size());
++    int tab = g_menuTab;
++    if ((pressed & (kActBack | kActMinus)) != 0) {
++        CloseSettingsPage();
++        return;
++    }
++    if ((pressed & kActPrevTab) != 0) tab = Cycle(tab, -1, kTabCount);
++    if ((pressed & kActNextTab) != 0) tab = Cycle(tab, 1, kTabCount);
++    int row = std::clamp(g_menuRow, 0, std::max(rowsBefore - 1, 0));
++    if ((pressed & kActUp) != 0) row = std::max(row - 1, 0);
++    if ((pressed & kActDown) != 0) row = std::min(row + 1, rowsBefore - 1);
++    int change = 2;  // none
++    if ((pressed & kActLeft) != 0) change = -1;
++    if ((pressed & kActRight) != 0) change = 1;
++    if ((pressed & kActConfirm) != 0) change = 0;
++
++    // Layout, in 1280x720 units (s scales them to the screen).
++    const float left = 96 * s, right = W - 96 * s, listTop = 152 * s, listBottom = H - 112 * s;
++    const float rowH = 52 * s, rowStep = 60 * s, valueW = 420 * s;
++    const ImVec2 backA(56 * s, H - 92 * s), backB(56 * s + 190 * s, H - 40 * s);
++
++    // Touch: tabs, rows (their arrows change the value) and Back.
++    std::array<std::pair<ImVec2, ImVec2>, kTabCount> tabRects;
++    float tabX = 112 * s;
++    for (int t = 0; t < kTabCount; ++t) {
++        const float w = UiTextSize(26 * s, kTabNames[t]).x + 48 * s;
++        tabRects[t] = {ImVec2(tabX, 80 * s), ImVec2(tabX + w, 120 * s)};
++        if (Tapped(tabRects[t].first, tabRects[t].second)) tab = t;
++        tabX += w + 12 * s;
++    }
++    if (Tapped(backA, backB)) {
++        CloseSettingsPage();
++        return;
++    }
++    const int visible = std::max(1, static_cast<int>((listBottom - listTop + rowStep - rowH) / rowStep));
++    for (int i = g_menuFirstRow; i < rowsBefore && i < g_menuFirstRow + visible; ++i) {
++        const float y = listTop + (i - g_menuFirstRow) * rowStep;
++        if (!Tapped(ImVec2(left, y), ImVec2(right, y + rowH))) continue;
++        const float x = ImGui::GetIO().MousePos.x;
++        if (rows[i].value.empty() || x < right - valueW) {
++            if (row == i && rows[i].value.empty()) change = 0;
++            row = i;
++        } else {
++            row = i;
++            change = x < right - valueW * 0.5f ? -1 : 1;
++        }
++    }
++
++    if (tab != g_menuTab) {
++        g_menuTab = tab;
++        g_menuRow = g_menuFirstRow = 0;
++        g_menuNote.clear();
++        rows = MenuRows();
++    } else {
++        if (row != g_menuRow) g_menuNote.clear();
++        g_menuRow = row;
++        if (change != 2 && row < rowsBefore) {
++            rows[row].change(change);
++            if (!g_menuOpen) return;
++            rows = MenuRows();
++        }
++    }
++    const int count = static_cast<int>(rows.size());
++    g_menuRow = std::clamp(g_menuRow, 0, std::max(count - 1, 0));
++    g_menuFirstRow = std::clamp(g_menuFirstRow, std::max(0, g_menuRow - visible + 1), g_menuRow);
++
++    // A striped backdrop like the game's menus, its title, the tab bar and a banner line.
++    dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), IM_COL32(241, 241, 241, 255));
++    for (float y = 0; y < H; y += 8 * s) {
++        dl->AddRectFilled(ImVec2(0, y), ImVec2(W, y + 3 * s), IM_COL32(230, 230, 233, 255));
++    }
++    UiText(dl, 42 * s, ImVec2(70 * s, 22 * s), IM_COL32(112, 112, 112, 255), "Settings");
++    ButtonGlyph(dl, ImVec2(86 * s, 100 * s), 15 * s, "L");
++    for (int t = 0; t < kTabCount; ++t) {
++        const auto [a, b] = tabRects[t];
++        const bool on = t == g_menuTab;
++        dl->AddRectFilled(a, b, on ? IM_COL32(44, 116, 228, 255) : IM_COL32(252, 252, 252, 255), 20 * s);
++        dl->AddRect(a, b, on ? IM_COL32(24, 72, 176, 255) : IM_COL32(150, 150, 150, 255), 20 * s, 0, 2.5f * s);
++        const ImVec2 size = UiTextSize(26 * s, kTabNames[t]);
++        UiText(dl, 26 * s, ImVec2((a.x + b.x - size.x) * 0.5f, (a.y + b.y - size.y) * 0.5f),
++               on ? IM_COL32_WHITE : IM_COL32(96, 96, 96, 255), kTabNames[t]);
++    }
++    ButtonGlyph(dl, ImVec2(tabX + 16 * s, 100 * s), 15 * s, "R");
++    dl->AddLine(ImVec2(0, 136 * s), ImVec2(W, 136 * s), IM_COL32(150, 200, 250, 255), 6 * s);
++    dl->AddLine(ImVec2(0, 141 * s), ImVec2(W, 141 * s), IM_COL32(112, 112, 228, 255), 3 * s);
++
++    // Rows: the game's blue-rimmed panels; the selected one turns yellow.
++    dl->PushClipRect(ImVec2(0, listTop - 8 * s), ImVec2(W, listBottom + 8 * s), true);
++    for (int i = g_menuFirstRow; i < count && i < g_menuFirstRow + visible; ++i) {
++        const MenuRow& item = rows[i];
++        const bool on = i == g_menuRow;
++        const float y = listTop + (i - g_menuFirstRow) * rowStep, r = 14 * s;
++        const ImVec2 a(left, y), b(right, y + rowH);
++        if (on) dl->AddRect(ImVec2(a.x - 4 * s, a.y - 4 * s), ImVec2(b.x + 4 * s, b.y + 4 * s), IM_COL32(255, 214, 64, 140), r + 4 * s, 0, 6 * s);
++        dl->AddRectFilled(a, b, on ? IM_COL32(255, 232, 128, 255) : IM_COL32(222, 238, 255, 255), r);
++        dl->AddRectFilled(a, ImVec2(b.x, y + rowH * 0.5f), on ? IM_COL32(255, 247, 196, 255) : IM_COL32(255, 255, 255, 255), r,
++                          ImDrawFlags_RoundCornersTop);
++        dl->AddRect(a, b, on ? IM_COL32(232, 160, 0, 255) : IM_COL32(52, 140, 228, 255), r, 0, 3.5f * s);
++        const float px = 27 * s;
++        UiText(dl, px, ImVec2(a.x + 26 * s, y + (rowH - UiTextSize(px, item.label.c_str()).y) * 0.5f),
++               IM_COL32(48, 48, 48, 255), item.label.c_str());
++        if (item.value.empty()) {
++            ButtonGlyph(dl, ImVec2(b.x - 34 * s, y + rowH * 0.5f), 14 * s, "A");
++            continue;
++        }
++        const float cy = y + rowH * 0.5f, ax = b.x - valueW + 18 * s, bx = b.x - 22 * s, t = 9 * s;
++        const ImU32 arrow = on ? IM_COL32(200, 110, 0, 255) : IM_COL32(52, 120, 210, 255);
++        dl->AddTriangleFilled(ImVec2(ax, cy), ImVec2(ax + t * 1.4f, cy - t), ImVec2(ax + t * 1.4f, cy + t), arrow);
++        dl->AddTriangleFilled(ImVec2(bx, cy), ImVec2(bx - t * 1.4f, cy - t), ImVec2(bx - t * 1.4f, cy + t), arrow);
++        const ImVec2 size = UiTextSize(px, item.value.c_str());
++        UiText(dl, px, ImVec2((ax + bx - size.x) * 0.5f, cy - size.y * 0.5f), IM_COL32(28, 72, 168, 255), item.value.c_str());
++    }
++    dl->PopClipRect();
++    if (g_menuFirstRow > 0) UiText(dl, 22 * s, ImVec2(W * 0.5f - 8 * s, listTop - 26 * s), IM_COL32(52, 120, 210, 255), "^");
++    if (g_menuFirstRow + visible < count) UiText(dl, 22 * s, ImVec2(W * 0.5f - 8 * s, listBottom - 4 * s), IM_COL32(52, 120, 210, 255), "v");
++
++    // Bottom: Back, and the help strip the game uses for a button's explanation.
++    Pill(dl, backA, backB, "B", "Back", s);
++    const ImVec2 helpA(backB.x + 40 * s, H - 100 * s), helpB(W, H - 32 * s);
++    dl->AddRectFilledMultiColor(helpA, helpB, IM_COL32(120, 128, 236, 235), IM_COL32(170, 186, 255, 235),
++                                IM_COL32(170, 186, 255, 235), IM_COL32(120, 128, 236, 235));
++    const std::string& help = !g_menuNote.empty() ? g_menuNote : (count > 0 ? rows[g_menuRow].help : g_switchControllerStatus);
++    UiText(dl, 21 * s, ImVec2(helpA.x + 20 * s, helpA.y + 9 * s), IM_COL32_WHITE, help.c_str(), IM_COL32(40, 48, 128, 255),
++           helpB.x - helpA.x - 48 * s);
++}
++
++// The entry on the game's menus, and the page once it is open. Called every frame.
++void DrawGameMenu() {
++    const ImGuiIO& io = ImGui::GetIO();
++    const float W = io.DisplaySize.x, H = io.DisplaySize.y;
++    if (W <= 0.0f || H <= 0.0f) return;
++    const float s = H / 720.0f;
++    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    const uint32_t pressed = PressedMenuActions();
++    if (g_menuOpen) {
++        DrawSettingsPage(dl, W, H, s, pressed);
++        return;
++    }
++    if (g_menuHoldBlock) {
++        // The game's own reads: B or - that closed the page must not reach the game as a new press.
++        bool held = false;
++        for (unsigned player = 0; player < 4; ++player) {
++            KartPadMobileClassicInputSnapshot snapshot{};
++            held |= KartPadMobileReadClassicInputForPlayer(player, &snapshot) && snapshot.buttons != 0;
++        }
++        g_menuHoldBlock = held;
++    }
++    const GameMenu where = ReadGameMenu();
++    if (where == GameMenu::None || g_topBarVisible || StartupScreenVisible()) return;
++    // Main menu: the free stretch of its top bar, between the title and Licence Settings. Pause
++    // menus: bottom left, where other menus have Back.
++    const ImVec2 size(220 * s, 48 * s);
++    const ImVec2 a = where == GameMenu::Main ? ImVec2(W * 0.5f - size.x * 0.5f, 30 * s) : ImVec2(56 * s, H - 92 * s);
++    const ImVec2 b(a.x + size.x, a.y + size.y);
++    Pill(dl, a, b, "-", "Settings", s);
++    if ((pressed & kActMinus) != 0 || Tapped(a, b)) {
++        g_menuOpen = true;
++        g_menuRow = g_menuFirstRow = 0;
++        g_menuNote.clear();
++    }
++}
++
++bool GameMenuBlocksInput() { return g_menuOpen || g_menuHoldBlock; }
++
++// The ImGui port menu below is a developer tool now: perf.cfg port_menu 1 brings back L + R3.
++bool PortMenuShortcut() {
++    static const bool on = kartpad_opt && kartpad_opt("port_menu", 0) != 0;
++    return on;
++}
++
 +// On a console the desktop menu bar cannot take controller focus, so the port menu is a centred
 +// window that grabs focus when it opens. D-pad moves, A selects, B backs out, L + R3 closes it.
 +void DrawPortMenu() {
@@ -7911,6 +8469,9 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +} // namespace
 +
 +void InitializeRuntimeSettings() noexcept {
++#if defined(__SWITCH__)
++    LoadUiFont();  // before ImGui's first frame builds the font atlas
++#endif
 +    controller_mapping_wizard::LoadPersistedMappings();
 +    ApplyConfiguredMappings();
 +    AudioBackend::Instance().SetMasterVolume(static_cast<float>(g_audioVolumePercent) / 100.0f);
@@ -7959,10 +8520,16 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +            SetTopBarVisible(!g_topBarVisible);
 +        }
 +        // Consoles have no F10: L + R3 (left shoulder + right stick click), in either order,
-+        // opens and closes the port menu.
++        // opens and closes the port menu. On the Switch players use the settings in the game's
++        // menus; the shortcut is for developers (perf.cfg port_menu 1).
 +        static bool leftShoulderHeld = false;
 +        static bool rightStickHeld = false;
-+        if (ev->sdl.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev->sdl.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
++#if defined(__SWITCH__)
++        const bool chord = PortMenuShortcut();
++#else
++        constexpr bool chord = true;
++#endif
++        if (chord && (ev->sdl.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev->sdl.type == SDL_EVENT_GAMEPAD_BUTTON_UP)) {
 +            const bool down = ev->sdl.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
 +            const bool wasChord = leftShoulderHeld && rightStickHeld;
 +            if (ev->sdl.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) leftShoulderHeld = down;
@@ -8006,7 +8573,12 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +    controller_mapping_wizard::Draw();
 +    // The wizard captures raw presses; keep them out of the game even when the
 +    // top bar is hidden mid-setup.
++#if defined(__SWITCH__)
++    DrawGameMenu();
++    PADBlockInput(g_topBarVisible || controller_mapping_wizard::IsActive() || GameMenuBlocksInput());
++#else
 +    PADBlockInput(g_topBarVisible || controller_mapping_wizard::IsActive());
++#endif
 +    DrawStartupScreen();
 +}
 +

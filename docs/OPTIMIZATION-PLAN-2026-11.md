@@ -316,6 +316,92 @@ Vanilla's instruction line is clang inlining smaller callees: its hottest functi
   (`cp_register_write_unchanged`, first line of `handle_cp`). What is left is ~47 setter calls on the GX HLE thread,
   which is 80-90% idle in single-player and 2P races (Eden profiles).
 
+## Status (2026-11-29, evening): cold shaders at a new course's start
+
+Issue #4's "black screen with music at the start of some Retro Rewind tracks" is in the owner's 11-28 hardware
+log: 13.35 s without a present at an RR course start, 38 pipelines queued, each built in 0.4-1.5 s, `[gx_hle]
+STALL: guest waiting 11.0 s in sync`. The first frame of a new scene takes its color EFB copies for the first
+time, so Aurora treats them as persistent (`GXFrameBuffer.cpp`: not produced consecutively) and the frame
+worker waits for every pipeline of those passes (`wait_pipeline_for_persistent_pass`) even with skip-unready
+on. A cache-miss pipeline needs Tint on a pipeline worker and then uam, which runs on **one** thread at
+priority 0x3B (`switch/deko/shaders.cpp`), so the stall is the sum of the course's new stages.
+
+- **Seed refreshed** (`private/deko-training`, old files kept as `*.before-20261129.*`): the 10-28 seed plus
+  Eden's own compiles (`private/deko-training/eden-20261129`: vanilla attract demos, 1P/2P races, RR races).
+  DKSH 3258 -> 3427 shaders, 5558 -> 5972 stage records (same compiler id); recipes 4236 -> 4590 (new seed id,
+  so consoles merge it again). 2026-11-30: plus the owner's console caches (`private/deko-training/pull-20261130`,
+  every RR course played there): 3803 shaders, 7002 stage records, 5453 recipes (seed id 54da1b0ef4e0ebe9),
+  20.3 MB of DKSH, ~60% of the 32 MiB code block. Previous files: `*.before-20261130.*`.
+  Full RR coverage is not reachable this way: RR has no attract demo (10 min on its title compiled nothing),
+  222 retro tracks need per-track menu navigation in Eden (~9 h), and at ~15-25 new shaders a track the seed
+  would overflow the code block, which loads every seed shader at boot (`shader_cache.cpp`). That needs lazy
+  seed loading first (seed entries start Compiled, `shader_usable` loads them; `NamedShader` copies an
+  initialized `DkShader` today).
+- **`shader_trace` (default 0)**: `ShaderCompileTrace` wrote the WGSL and three JSON phases to the SD card for
+  every cache-miss stage, ~24 file operations a stage since the 11-29 `remove()` fix made its renames succeed
+  (before, a failed rename turned it off after the first capture). `shader_trace 1` turns it back on.
+- **`uam_any_core` (default 1)**: the compiler role pinned uam to core 2 with pipeline worker #0, whose Tint
+  (0x2E) preempts uam (0x3B) there. uam now may run on every worker core (`kartpad_worker_core_mask`); at 0x3B it
+  only takes idle time. Eden could not measure it: with the 10-28 seed and Eden's own caches moved aside, the
+  scripted vanilla GP race built no pipeline at all (4 runs, `uam_any_core` 1/0), so the hardware log lines
+  below decide.
+- **Session journal batched**: compiled stages' records reach `sessions/*/stages.bin` with the 5 s batch
+  (`save_usage`) instead of an SD write per record on uam's thread; `dksh_local.bin` is still written at once.
+- GX worker copies, checked and left alone: in the Eden 2P profile `memcpy` is 37% of the GX worker's busy time,
+  65% of it the per-draw uniform block into mapped GPU memory (`shader_info.cpp:770`) and 29% vertex pushes
+  (`common.cpp:1562`). Each uniform starts with per-draw `vtxStart` and vertex-array offsets, so blocks never
+  repeat; splitting per-draw from per-material data or trimming the 8-light array changes the shaders' GLSL,
+  which invalidates the whole shader seed. Eden also overstates memcpy (it runs through the JIT).
+- New log lines for the next hardware session: `shader misses: N stages; per stage: Tint X ms, uam wait Y ms`
+  (pipeline workers) and `shaders: uam compiled N stages, Z ms each` (the uam thread), every 16.
+
+## Status (2026-11-30): GPU work for 1.5x internal resolution at stock clocks
+
+Goal: the settings menu's Resolution 1.5x (EFB 960x792) at a steady 60 in handheld, GPU at its stock 307 MHz
+and memory at 1331 MHz (the owner's 11-30 log). At 1x a Retro Rewind race holds 60 with the frame fence at
+0 ms, so the GPU was not the limit there. Eden at 1.5x (runs/gpu1-new): 29 passes on 20.7 Mpixel of
+targets, 16 load-op clears (6.4 Mpixel), 5 image copies (5.6 Mpixel) per frame. Before this round the EFB had
+no Maxwell compression, so every clear and every draw's colour/depth traffic was full-width DRAM bandwidth.
+
+- **Render-target compression** (`gpu_compression`, `gpu_depth_compression`, default 1; `dk_objects.cpp`):
+  `DkImageFlags_HwCompression` on the EFB's colour and depth (Aurora's "Render texture", "Depth texture",
+  "Offscreen Color/Depth"). Copy targets stay uncompressed (written once, sampled). SFA-NX, which runs this
+  same adapter, measured compression + Z-cull + a 460 MHz clock together at -2.5 to -3 ms of GPU pass time
+  at 720p handheld.
+- **Copies out of compressed targets are draws** (`backend_commands.cpp` `draw_copy`, `copy_fsh.glsl`): the
+  copy engine reads compressed colour slowly (SFA-NX: a 2 ms stall) and compressed depth wrongly. Image ->
+  image copies from a compressed source draw texel p + offset into the destination (any offset; copy
+  destinations now carry `DkImageFlags_UsageRender`, which does not change a block-linear layout). Image ->
+  buffer copies and the depth snapshot first draw into an uncompressed scratch image (`readable_copy`; depth
+  becomes R32 float). Anything that still reaches the copy engine with compressed data logs
+  `WARNING: ... by the copy engine`. Eden ran every copy through the draw path, with the same picture.
+  `copy_fsh.dksh` was compiled by the project's patched uam (`E:\tools\build\uam`, deterministic scheduling)
+  and added to `aio-prebuilt/dksh` with its hash; release toolkits need it too.
+- **Z-cull** (`gpu_zcull`, default 0): the queue flag, with a zcull invalidation at every pass begin (deko3d
+  keeps one zcull context, so culling only uses depth written in the same pass). Off until a hardware A/B:
+  SwitchWakerHD saw depth-biased decals lose 4x8 tiles with it.
+- **Work line** now counts load-op clears: `N clears (M Mpixel)`.
+- Not done: the official 460.8 MHz handheld GPU profile (`apm` 0x92220008, retail, not an overclock; SFA-NX
+  ships it as an option) is left out because the goal is stock clocks.
+- Builds `rr-gpu1`, `base-gpu1` (`private/perf/candidates`).
+- **Hardware, rr-gpu1 at 1.5x** (`private/perf/hw-gpu1-20261130`, stock 307/1331 MHz in races): races at
+  30-44 fps, GPU-bound. GPU frame span 13-19 ms (render passes 11.6-15.5 ms): the main scene pass 6-10 ms,
+  a second scene pass 2.3-3.6 ms, 11 copy conversions 0.9-1.2 ms, the presentation snapshot 0.26 ms, and
+  1.2-3 ms outside passes (copies, present). No copy-engine fallback warnings. With widescreen the 1.5x EFB
+  is 1408x792 (1.1 Mpixel), not 960x792.
+- **Round 2** (`rr-gpu2`, `base-gpu2`), from an Eden frame trace (`gpu_frame_trace`, runs/gpu2-trace):
+  - Aurora snapshotted the **whole EFB** before every converted copy that also clears, 5 a race frame
+    (5.6 Mpixel), though render_impl records the conversion right after the pass and before the next pass's
+    clear. `gpu_resolve_snapshot` (default 0) skips the snapshot; the conversion samples the EFB itself.
+  - Copy conversions (`tex_copy_conv`) load instead of clearing their target: the unblended full-target
+    triangle writes every pixel.
+  - `gpu_frame_trace N`: one frame in N logs its passes (target, clears, draws) and copies, so the timing's
+    "Render pass N" labels can be read. `gpu_timing 2`: one frame in 120 also times every draw (behind full
+    barriers, for ranking) and the 30 s report lists the costliest draws (pass, draw number, fragment shader
+    hash, vertices, blend/zwrite).
+  - Aurora edits are recorded by `builder/regen-runtime-patches.py` (needs GNU `diff` on PATH; GitHub
+    Desktop's git has one); it also picked up the tilt-steering settings rows earlier sessions left unrecorded.
+
 ## Shared setup for the translator items (1, 2, 5, 6)
 
 - Translator source (C#, .NET 8): `<work>/ws/build/wiicompiled-fpscr/translator`, where `<work>` is

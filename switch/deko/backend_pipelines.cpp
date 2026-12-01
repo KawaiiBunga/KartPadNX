@@ -10,6 +10,22 @@ namespace kd {
 std::unordered_map<std::string, Stage> stageCache;
 std::unordered_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
 std::unordered_map<WGPUShaderModule, std::pair<std::string, int>> modules;
+uint64_t micros_since(std::chrono::steady_clock::time_point start) {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count());
+}
+// Shader cache misses (a stage the seed and dksh_local.bin lack), logged every 16: Tint on the
+// pipeline worker, then the wait for uam's single worker (queue + compile).
+void count_stage_miss(uint64_t tintUs, uint64_t uamUs) {
+  static std::atomic<uint64_t> tintSum{0}, uamSum{0}, misses{0};
+  tintSum += tintUs;
+  uamSum += uamUs;
+  const uint64_t n = ++misses;
+  if (n % 16 == 0)
+    swdk::dklog("shader misses: %llu stages; per stage: Tint %.1f ms, uam wait %.1f ms",
+                (unsigned long long)n, tintSum.load() / 1000.0 / n, uamSum.load() / 1000.0 / n);
+}
 Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) {
   std::string source;
   {
@@ -39,7 +55,9 @@ Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) 
     return s;
   }
   ShaderCompileTrace trace(key, static_cast<unsigned>(stage), source);
+  const auto tintStart = std::chrono::steady_clock::now();
   auto r = wgsl_to_glsl(source, str(entry), stage, BindingScheme::Sequential);
+  const uint64_t tintUs = micros_since(tintStart);
   trace.phase("tint-exit");
   if (!r.ok)
     fatal("Tint: %s", r.error.c_str());
@@ -61,9 +79,11 @@ Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) 
     }
   }
 #endif
+  const auto uamStart = std::chrono::steady_clock::now();
   shader_compile(s.shader, r.glsl, true);
   if (!shader_wait(s.shader))
     fatal("uam failed compiling %s", str(entry).c_str());
+  count_stage_miss(tintUs, micros_since(uamStart));
   trace.phase("done");
   {
     std::lock_guard compilerLock(compilerMutex);
@@ -80,11 +100,6 @@ struct BuildTimes {
   std::atomic<uint64_t> moduleUs{0}, modules{0}, stagesUs{0}, stateUs{0}, pipelines{0};
 };
 BuildTimes buildTimes;
-uint64_t micros_since(std::chrono::steady_clock::time_point start) {
-  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count());
-}
 void count_pipeline_build(uint64_t stagesUs, uint64_t stateUs) {
   buildTimes.stagesUs += stagesUs;
   buildTimes.stateUs += stateUs;

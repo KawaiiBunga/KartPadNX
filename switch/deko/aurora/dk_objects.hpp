@@ -36,6 +36,8 @@ struct Tex {
     uint32_t width = 0, height = 0, layers = 1, mips = 1, samples = 1;
     uint64_t usage = 0;
     bool depth = false, compressed = false, valid = false;
+    bool hwCompression = false;  // Maxwell render-target compression (make_texture): the copy engine must not read it
+    bool drawable = false;       // DkImageFlags_UsageRender: a copy may draw into it
     uint8_t blockW = 1, blockH = 1, blockBytes = 4;
     DkImage image{};
     swdk::ImageAlloc mem;

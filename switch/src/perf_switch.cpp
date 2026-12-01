@@ -565,6 +565,10 @@ extern "C" int kartpad_thread_apply(int role, int index) {
   return 1;
 }
 
+extern "C" unsigned long long kartpad_worker_core_mask(void) {
+  return kartpad_perf_tuned() ? worker_mask() : 0;
+}
+
 // Called by the pthread_create trampoline (clang_tls_switch.c) for every new
 // thread before its entry point runs, so no stray thread lands on the guest core.
 extern "C" void kartpad_thread_default_placement(void) {

@@ -104,8 +104,11 @@ void kartpad_deko_depth_snapshot(WGPUCommandEncoder encoder, WGPUTextureView vie
     auto *v = kd::find_view(hold.Get());
     DkCopyBuf dst{slot->data.gpu, params.srcWidth * 4, bytes};
     DkImageRect rect{0, 0, 0, params.srcWidth, params.srcHeight, 1};
+    // A compressed depth target is drawn into a float image first (the copy engine misreads it).
+    DkImageView source = v->view;
+    kd::readable_copy(v->tex, v->view, 0, 0, params.srcWidth, params.srcHeight, source);
     ++swdk::g_work.texToBuf;  // work: the next barrier must not be deduplicated away
-    dkCmdBufCopyImageToBuffer(swdk::R.cmd, &v->view, &rect, &dst, 0);
+    dkCmdBufCopyImageToBuffer(swdk::R.cmd, &source, &rect, &dst, 0);
     kd::barrier();
     dkCmdBufSignalFence(swdk::R.cmd, &slot->fence, true);
   });

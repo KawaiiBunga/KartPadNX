@@ -61,7 +61,10 @@ ObjectStats g_stats;  // under g_mutex
 std::mutex g_slotMutex;
 std::vector<uint32_t> g_freedSlots;
 
-bool g_compression = false;  // COS_DK_COMPRESSION=1: hardware compression on colour render targets
+// perf.cfg gpu_compression / gpu_depth_compression (default 1): Maxwell hardware compression on the EFB's
+// colour / depth targets (make_texture). Read at the first texture.
+bool g_compression = false;
+bool g_depthCompression = false;
 
 template <class T> T* find(std::unordered_map<const void*, T*>& map, const void* h) {
     if (!h) return nullptr;
@@ -159,9 +162,11 @@ void release_bind_group(BindGroup* g) {
 // ---- creation
 Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     static bool once = [] {
-        g_compression = swdk::env_flag("COS_DK_COMPRESSION", false);
-        dklog("textures: images in the deko3d image heap; colour render targets %s (COS_DK_COMPRESSION=1)",
-              g_compression ? "with hardware compression" : "without hardware compression");
+        g_compression = !kartpad_opt || kartpad_opt("gpu_compression", 1) != 0;
+        g_depthCompression = !kartpad_opt || kartpad_opt("gpu_depth_compression", 1) != 0;
+        dklog("textures: images in the deko3d image heap; EFB targets: colour %s, depth %s "
+              "(perf.cfg gpu_compression, gpu_depth_compression)",
+              g_compression ? "compressed" : "uncompressed", g_depthCompression ? "compressed" : "uncompressed");
         return true;
     }();
     (void)once;
@@ -206,9 +211,20 @@ Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     m.dimensions[2] = m.type == DkImageType_2D ? 0 : t->layers;
     m.mipLevels = t->mips;
     const bool render = (d.usage & WGPUTextureUsage_RenderAttachment) != 0;
-    if (render && f.canRender) m.flags |= DkImageFlags_UsageRender;
+    // Copy destinations can render too (block-linear layout is the same), so a copy out of a compressed
+    // target can be drawn into them (backend_commands.cpp copy_by_draw).
+    const bool copyDst = (d.usage & WGPUTextureUsage_CopyDst) != 0 && !f.depth && !f.compressed;
+    if ((render || copyDst) && f.canRender) m.flags |= DkImageFlags_UsageRender;
     if (f.can2d) m.flags |= DkImageFlags_Usage2DEngine;
-    if (render && g_compression && !f.depth) m.flags |= DkImageFlags_HwCompression;
+    // Compression saves DRAM bandwidth on every draw and makes clears nearly free, which is what higher
+    // internal resolutions run out of. Only the EFB's own targets (Aurora's labels in webgpu/gpu.cpp and
+    // gfx/common.cpp): they take all the scene's draws; copy targets are written once and sampled.
+    const bool efb = t->label == "Render texture" || t->label == "Depth texture" ||
+                     t->label == "Offscreen Color" || t->label == "Offscreen Depth";
+    if (render && f.canRender && efb && t->samples == 1 && (f.depth ? g_depthCompression : g_compression))
+        m.flags |= DkImageFlags_HwCompression;
+    t->hwCompression = (m.flags & DkImageFlags_HwCompression) != 0;
+    t->drawable = (m.flags & DkImageFlags_UsageRender) != 0;
     swdk::image_tile_size_fix(m, f.compressed ? (t->height + f.blockH - 1) / f.blockH : t->height);
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &m);

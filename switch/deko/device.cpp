@@ -279,12 +279,15 @@ void frame_stats(uint64_t presentNs) {
                       now_.bufUploads - seen.bufUploads, now_.bufUploadBytes - seen.bufUploadBytes,
                       now_.bufToTex - seen.bufToTex, now_.bufToTexBytes - seen.bufToTexBytes,
                       now_.texToTex - seen.texToTex, now_.texToTexPixels - seen.texToTexPixels,
-                      now_.texToBuf - seen.texToBuf, now_.bufToBuf - seen.bufToBuf};
+                      now_.texToBuf - seen.texToBuf, now_.bufToBuf - seen.bufToBuf,
+                      now_.clears - seen.clears, now_.clearPixels - seen.clearPixels};
     seen = g_work;
-    dklog("work per present: %.1f render passes (%.2f Mpixel targets), %.0f draws, %.1f barriers (%.1f left out); "
+    dklog("work per present: %.1f render passes (%.2f Mpixel targets), %.1f clears (%.2f Mpixel), %.0f draws, "
+          "%.1f barriers (%.1f left out); "
           "%.1f texture uploads (%.0f KiB), %.1f buffer uploads (%.0f KiB), buffer->image %.1f (%.0f KiB), "
           "image->image %.1f (%.2f Mpixel), image->buffer %.2f, buffer->buffer %.2f",
-          double(w.passes) / n, double(w.passPixels) / n / 1e6, double(w.draws) / n, double(w.barriers) / n,
+          double(w.passes) / n, double(w.passPixels) / n / 1e6, double(w.clears) / n, double(w.clearPixels) / n / 1e6,
+          double(w.draws) / n, double(w.barriers) / n,
           double(w.barriersSkipped) / n, double(w.texUploads) / n, double(w.texUploadBytes) / n / 1024, double(w.bufUploads) / n,
           double(w.bufUploadBytes) / n / 1024, double(w.bufToTex) / n, double(w.bufToTexBytes) / n / 1024,
           double(w.texToTex) / n, double(w.texToTexPixels) / n / 1e6, double(w.texToBuf) / n,
@@ -677,10 +680,11 @@ extern "C" void aurora_switch_dk_init(uint32_t gxConfigVersion) {
 
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, R.device);
-    // zcull off unless COS_DK_ZCULL=1: SwitchWakerHD saw depth-biased decals lose whole 4x8-pixel tiles
-    // with it, and the GL path's driver (Mesa nouveau) never enables it (plan section 7.5)
-    const char* zcull = getenv("COS_DK_ZCULL");
-    R.zcull = zcull && *zcull && *zcull != '0';
+    // zcull off unless perf.cfg gpu_zcull 1 (or COS_DK_ZCULL=1): SwitchWakerHD saw depth-biased decals lose
+    // whole 4x8-pixel tiles with it, and the GL path's driver (Mesa nouveau) never enables it (plan section
+    // 7.5). deko3d keeps one zcull context, so with it on every render pass begins with a zcull invalidation
+    // (backend_commands.cpp): culling then only uses depth written inside the pass, never stale data.
+    R.zcull = env_flag("COS_DK_ZCULL", false) || (kartpad_opt && kartpad_opt("gpu_zcull", 0) != 0);
     qm.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio |
                (R.zcull ? DkQueueFlags_EnableZcull : DkQueueFlags_DisableZcull);
     qm.commandMemorySize = kQueueCommandMemory;

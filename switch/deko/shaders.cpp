@@ -38,6 +38,8 @@
 
 extern "C" void cos_switch_thread_role(int role);  // backend_present.cpp
 extern "C" const char kartpad_build_stamp[] __attribute__((weak));
+extern "C" unsigned long long kartpad_worker_core_mask(void) __attribute__((weak));  // perf_switch.cpp
+extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
 constexpr int kThreadRoleCompile = 5;              // COS_SWITCH_THREAD_COMPILE (cos_switch.h)
 
 #ifndef COS_SWITCH_DATA_DIR
@@ -73,9 +75,10 @@ uint64_t g_compilerId = 0;
 std::mutex g_cacheMutex;
 bool g_cacheWritable = true;
 std::string g_sessionPath;
-// Stage records of cache hits, appended to the session journal by save_usage (g_cacheMutex). A
-// hit's record is already in a cache file, so it must not cost the pipeline build SD-card I/O:
-// three opens per stage serialized the warm boot preload on the card (108 s for 3550 pipelines).
+// Session journal records not yet written, appended by save_usage (g_cacheMutex): cache hits' stage
+// records and copies of what append_cache wrote to dksh_local.bin. They must not cost the pipeline
+// build SD-card I/O: three opens per stage serialized the warm boot preload on the card (108 s for
+// 3550 pipelines).
 std::vector<uint8_t> g_sessionStages;
 std::unordered_map<ShaderEntry*, uint64_t> g_savedUses;
 uint64_t g_lastUsageNs = 0;
@@ -86,10 +89,9 @@ void append_cache(const std::vector<uint8_t>& bytes) {
         g_cacheWritable=false;
         dklog("shaders: append failed; cache writes disabled until next launch: %s",kLocalPath);
     }
-    if (!g_sessionPath.empty() && !journal::write(g_sessionPath+"/stages.bin",bytes,"ab")) {
-        dklog("shaders: session journal write failed: %s",g_sessionPath.c_str());
-        g_sessionPath.clear();
-    }
+    // The session journal (training evidence) takes the batch save_usage writes every 5 s: one SD-card
+    // write fewer per compiled stage on uam's serial path.
+    if (!g_sessionPath.empty()) g_sessionStages.insert(g_sessionStages.end(), bytes.begin(), bytes.end());
 }
 
 void save_usage() {
@@ -171,10 +173,26 @@ bool take_job(Job* out) {
     return false;
 }
 
+// The compiler role pins this thread to one core, shared with pipeline worker #0, whose Tint
+// (priority 0x2E) preempts uam (0x3B) there while a stalled frame waits on both. Every worker core
+// lets the kernel run it on whichever is idle; at 0x3B it only takes idle time. perf.cfg
+// uam_any_core 0 keeps it pinned.
+void allow_worker_cores() {
+    if (!kartpad_worker_core_mask || (kartpad_opt && kartpad_opt("uam_any_core", 1) == 0)) return;
+    const u32 mask = u32(kartpad_worker_core_mask());
+    s32 ideal = -1;
+    u64 current = 0;
+    svcGetThreadCoreMask(&ideal, &current, CUR_THREAD_HANDLE);
+    if (ideal < 0 || !(mask & (1u << ideal))) return;
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, ideal, mask);
+    dklog("shaders: uam worker may run on cores 0x%X (ideal %d)%s", mask, ideal, R_FAILED(rc) ? " FAILED" : "");
+}
+
 void* worker_main(void*) {
     host_alloc_thread();
     cos_switch_thread_role(kThreadRoleCompile);
     svcSetThreadPriority(CUR_THREAD_HANDLE, kMaxThreadPriority);
+    allow_worker_cores();
     g_workerHandle.store(threadGetCurHandle(), std::memory_order_release);
     const uint64_t t0 = now_ns();
     uam::init(true);
@@ -197,6 +215,11 @@ void* worker_main(void*) {
         uam::Result res = uam::compile(e->stage == ShaderStage::Vertex ? uam::Stage::Vertex : uam::Stage::Fragment,
                                        job.glsl.c_str());
         const uint64_t ns = now_ns() - c0;
+        static uint64_t jobs = 0, jobNs = 0;
+        jobNs += ns;
+        if (++jobs % 16 == 0)
+            dklog("shaders: uam compiled %llu stages, %.1f ms each", (unsigned long long)jobs,
+                  double(jobNs) / 1e6 / double(jobs));
         const bool ok = res.ok && !res.dksh.empty();
         if (ok) {
             append_local(*e, res.dksh);
@@ -292,19 +315,17 @@ void read_local(uint32_t gxConfigVersion) {
             for (const DkshShaderRecord& r : file.shaders) {
                 if (r.dksh.empty()) continue;
                 ShaderEntry* e = shader_entry(r.stage, r.glslHash);
-                if (e->state.load() == ShaderState::Ready) {
+                if (e->state.load() != ShaderState::Missing) {
                     known++;
                     continue;
                 }
-                if (code_load(e->shader, r.dksh.data(), uint32_t(r.dksh.size()), "local DKSH")) {
-                    e->state.store(ShaderState::Ready);
-                    loaded++;
-                }
+                e->dksh = r.dksh;  // a copy: compact_local below rewrites the file from these records
+                e->state.store(ShaderState::Compiled);
+                loaded++;
             }
-            dklog("shaders: %s: %zu shaders compiled on this console loaded (%zu already in the initial cache, %zu "
-                  "bad records)",
+            dklog("shaders: %s: %zu shaders compiled on this console kept for their first draw (%zu already in the "
+                  "initial cache, %zu bad records)",
                   kLocalPath, loaded, known, file.badCrc);
-            g_loaded += loaded;
             shader_cache_add_names(file);
             if (g_cacheWritable) compact_local(file, data.size());
             return;
@@ -421,14 +442,17 @@ void shaders_init(uint32_t gxConfigVersion) {
     mkdir(COS_SWITCH_DATA_DIR "/Cache", 0777);
     mkdir(COS_SWITCH_DATA_DIR "/Cache/deko", 0777);
     g_budget = uint32_t(std::max(0L, env_long("COS_DK_SHADER_BUDGET", 0)));
+    read_local(gxConfigVersion);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        uint64_t ready = 0;
+        uint64_t available = 0;  // Compiled (loaded at first draw) or Ready
         for (auto& map : g_entries)
-            for (auto& [hash, e] : map) ready += e->state.load() == ShaderState::Ready;
-        g_loaded = ready;
+            for (auto& [hash, e] : map) {
+                const ShaderState s = e->state.load();
+                available += s == ShaderState::Compiled || s == ShaderState::Ready;
+            }
+        g_loaded = available;
     }
-    read_local(gxConfigVersion);
     mkdir(COS_SWITCH_DATA_DIR "/Cache/deko/sessions",0777);
     mkdir(COS_SWITCH_DATA_DIR "/Cache/deko/sources",0777);
     g_sessionPath=std::string(kFailDir)+"/sessions/"+std::to_string(std::time(nullptr))+"-"+std::to_string(now_ns());
@@ -448,7 +472,7 @@ void shaders_init(uint32_t gxConfigVersion) {
     }
     translate_init();
     start_worker();
-    dklog("shaders: %llu loaded; misses compiled by the uam worker and appended to %s; load budget %u per frame "
+    dklog("shaders: %llu available (loaded into code memory at first draw); misses compiled by the uam worker and appended to %s; load budget %u per frame "
           "(COS_DK_SHADER_BUDGET, 0 = no limit); a draw whose shader is not ready is skipped",
           (unsigned long long)g_loaded.load(), kLocalPath, g_budget);
     sched_report();

@@ -34,6 +34,8 @@ int kartpad_perf_tuned(void);
 int kartpad_thread_apply(int role, int index);
 // Per-thread CPU% since the previous call, formatted into buf (perf report).
 int kartpad_perf_thread_cpu(char* buf, int size);
+// Every core a non-guest thread may use (perf.cfg worker_mask), or 0 under `profile legacy`.
+unsigned long long kartpad_worker_core_mask(void);
 // Horizon priority for a role (lower value = higher priority).
 int kartpad_thread_priority(int role, int fallback);
 // Port-menu CPU boost (Config.toml cpu_boost): nonzero raises the CPU to 1785 MHz (the clock of

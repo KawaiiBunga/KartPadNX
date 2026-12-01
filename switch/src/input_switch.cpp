@@ -8,11 +8,12 @@
 // port menu edits these tables (KartPadInput*); sdmc:/switch/kartpad/controls.cfg keeps what
 // differs from the defaults.
 //
-// Motion controls (pN.sideways.motion = on, off by default): a lone sideways Joy-Con reaches the
-// game as a sideways Wii Remote with its accelerometer, so the game's own Wii Wheel code steers
-// by tilt and does tricks on a shake. The mapping above still applies: each Classic Controller
-// button becomes the Wii Remote button with the same race use (kTargets), the D-pad buttons (the
-// stick press by default) a shake, and the stick the remote's +Control Pad.
+// Motion controls (pN.motion = on, off by default): player N's controller, whichever style, reaches
+// the game as a sideways Wii Remote with its accelerometer, so the game's own Wii Wheel code steers
+// by tilting the controller like a wheel and does tricks on a shake. The mapping above still
+// applies: each Classic Controller button becomes the Wii Remote button with the same race use
+// (kTargets; A, the go button, sends 2), the D-pad buttons a shake, and the stick the remote's
+// +Control Pad.
 //
 // Reference for the target bit layout and stick scaling:
 //   ref/kartpad-main/runtime/src/android/controller_mapping.cpp
@@ -142,8 +143,7 @@ std::uint8_t DefaultTarget(unsigned input) {
 
 struct Mapping {
   std::uint8_t target[kInputCount];
-  std::uint8_t steer;   // 0 left stick, 1 right stick
-  std::uint8_t motion;  // one Joy-Con sideways: 1 = motion controls (a sideways Wii Remote)
+  std::uint8_t steer;  // 0 left stick, 1 right stick
 };
 
 // Player colours and texts in the controller applet. Two players split the screen top and bottom,
@@ -164,13 +164,26 @@ Mapping g_mapping[kPlayers][KARTPAD_INPUT_STYLE_COUNT];
 bool g_padsReady = false;
 bool g_configuredForGame = false;
 
-// Motion controls: each player's six-axis sensors (its npad's left and right Joy-Con), started
-// the first time they are read, and the button flick in progress.
+// The six-axis sensor each controller style tilts with, indexed by KartPadInputStyle (one Joy-Con
+// sideways: the left one), then a lone right Joy-Con's. A Joy-Con pair uses its right Joy-Con.
+constexpr struct {
+  u32 tag;
+  s32 handles;
+  const char* name;
+} kSensors[KARTPAD_INPUT_STYLE_COUNT + 1] = {
+    {HidNpadStyleTag_NpadFullKey, 1, "Pro Controller"}, {HidNpadStyleTag_NpadJoyDual, 2, "Joy-Con pair"},
+    {HidNpadStyleTag_NpadJoyLeft, 1, "left Joy-Con"},   {HidNpadStyleTag_NpadHandheld, 1, "handheld"},
+    {HidNpadStyleTag_NpadJoyRight, 1, "right Joy-Con"},
+};
+
+// Motion controls: whether each player has them on, their sensors (started the first time they are
+// read), and the button flick in progress.
 struct Motion {
-  HidSixAxisSensorHandle handle[2];
-  bool haveHandles = false;
-  bool started[2] = {};
+  bool on = false;
+  HidSixAxisSensorHandle handle[KARTPAD_INPUT_STYLE_COUNT + 1];
+  bool started[KARTPAD_INPUT_STYLE_COUNT + 1] = {};
   bool logged = false;
+  u64 logBlock = 0;
   u64 flickStart = 0;  // tick the flick began, 0: none
 };
 Motion g_motion[kPlayers];
@@ -205,7 +218,6 @@ void InitializePads() {
 void ResetMapping(Mapping& mapping) {
   for (unsigned input = 0; input < kInputCount; ++input) mapping.target[input] = DefaultTarget(input);
   mapping.steer = 0;
-  mapping.motion = 0;
 }
 
 int FindStyle(const char* key) {
@@ -231,7 +243,7 @@ int FindTarget(const char* key) {
 }
 
 // controls.cfg: `p<player>.<style>.<input> = <target>`, `p<player>.<style>.steer = right` and
-// `p<player>.sideways.motion = on`.
+// `p<player>.motion = on` (also read as `p<player>.<style>.motion = on`, the first builds' form).
 void LoadMapping() {
   for (auto& player : g_mapping) {
     for (Mapping& mapping : player) ResetMapping(mapping);
@@ -243,16 +255,18 @@ void LoadMapping() {
   while (std::fgets(line, sizeof(line), f) != nullptr) {
     unsigned player = 0;
     char style[16], input[16], value[16];
+    const bool motion = std::sscanf(line, " p%u.motion = %15[a-z]", &player, value) == 2 ||
+                        (std::sscanf(line, " p%u.%15[a-z].motion = %15[a-z]", &player, style, value) == 3);
+    if (motion) {
+      if (player < 1 || player > kPlayers) continue;
+      g_motion[player - 1].on = std::strcmp(value, "on") == 0;
+      ++applied;
+      continue;
+    }
     if (std::sscanf(line, " p%u.%15[a-z].%15[a-z_] = %15[a-z_]", &player, style, input, value) != 4) continue;
     const int s = FindStyle(style);
     if (player < 1 || player > kPlayers || s < 0) continue;
     Mapping& mapping = g_mapping[player - 1][s];
-    if (std::strcmp(input, "motion") == 0) {
-      if (s != KARTPAD_INPUT_JOYCON_SIDEWAYS) continue;
-      mapping.motion = std::strcmp(value, "on") == 0 ? 1 : 0;
-      ++applied;
-      continue;
-    }
     if (std::strcmp(input, "steer") == 0) {
       if (s == KARTPAD_INPUT_JOYCON_SIDEWAYS) continue;
       mapping.steer = std::strcmp(value, "right") == 0 ? 1 : 0;
@@ -274,15 +288,15 @@ std::string MappingText() {
   std::string text;
   char line[96];
   for (unsigned player = 0; player < kPlayers; ++player) {
+    if (g_motion[player].on) {
+      std::snprintf(line, sizeof(line), "p%u.motion = on\n", player + 1);
+      text += line;
+    }
     for (int s = 0; s < KARTPAD_INPUT_STYLE_COUNT; ++s) {
       const Mapping& mapping = g_mapping[player][s];
       const StyleInfo& style = kStyles[s];
       if (mapping.steer != 0) {
         std::snprintf(line, sizeof(line), "p%u.%s.steer = right\n", player + 1, style.key);
-        text += line;
-      }
-      if (mapping.motion != 0) {
-        std::snprintf(line, sizeof(line), "p%u.%s.motion = on\n", player + 1, style.key);
         text += line;
       }
       for (unsigned input = style.first; input < style.first + style.count; ++input) {
@@ -309,7 +323,7 @@ void SaveMapping(const std::string& text) {
   }
   std::fputs("# KartPad controller mapping (port menu > Controls): what differs from the defaults.\n"
              "# p<player>.<style>.<input> = <Classic Controller button>; p<player>.<style>.steer = right;\n"
-             "# p<player>.sideways.motion = on (motion controls: one Joy-Con as a sideways Wii Remote)\n",
+             "# p<player>.motion = on (motion controls: the controller as a sideways Wii Remote, tilt to steer)\n",
              f);
   std::fputs(text.c_str(), f);
   std::fclose(f);
@@ -410,42 +424,57 @@ std::uint32_t RemoteDpad(float x, float y) {
   return bits;
 }
 
-// The Joy-Con's accelerometer as the sideways remote's KPADStatus.acc, in g. HID gives it in the
-// Joy-Con's own frame whatever the hold type: x to its right, y to its top end, z out of its face,
-// pointing the way gravity pulls (lying face up: 0, 0, -1). KPAD's frame, also gravity: y out of
-// the face, z to the end with the 1 and 2 buttons, x towards the player when it lies level (held
-// level: 0, -1, 0). Held sideways, the left Joy-Con's top end is on the left like the remote's
-// pointer end, the right Joy-Con's on the right. False (acc untouched) without a reading.
-bool ReadRemoteAcc(unsigned player, bool leftJoyCon, float acc[3]) {
+// The controller's accelerometer as the sideways remote's KPADStatus.acc, in g. HID gives it in
+// the controller's own frame whatever the hold type: x to its right, y to its top (the shoulder
+// buttons; a Joy-Con's top end), z out of its face, pointing the way gravity pulls (lying face up:
+// 0, 0, -1). A lone Joy-Con held sideways is turned a quarter: the left one anticlockwise, the
+// right one clockwise. KPADStatus.acc as the game's Wii Wheel code reads it (checked in Eden with
+// scripted tilts): y out of the face (held level: 0, -1, 0), z falls as the remote's right end
+// drops (steers right), x is +1 held upright like a wheel, face towards the player. False (acc
+// untouched) without a reading.
+bool ReadRemoteAcc(unsigned player, int style, bool leftJoyCon, float acc[3]) {
   Motion& motion = g_motion[player];
-  if (!motion.haveHandles) {
-    hidGetSixAxisSensorHandles(&motion.handle[0], 1, NpadOf(player), HidNpadStyleTag_NpadJoyLeft);
-    hidGetSixAxisSensorHandles(&motion.handle[1], 1, NpadOf(player), HidNpadStyleTag_NpadJoyRight);
-    motion.haveHandles = true;
-  }
-  const int side = leftJoyCon ? 0 : 1;
-  if (!motion.started[side]) {
-    const Result rc = hidStartSixAxisSensor(motion.handle[side]);
-    std::fprintf(stderr, "[input] player %u: %s Joy-Con motion sensor started, rc=0x%x\n", player + 1,
-                 leftJoyCon ? "left" : "right", rc);
-    motion.started[side] = true;
+  const int sensor = style == KARTPAD_INPUT_JOYCON_SIDEWAYS && !leftJoyCon ? KARTPAD_INPUT_STYLE_COUNT : style;
+  if (!motion.started[sensor]) {
+    HidSixAxisSensorHandle handles[2] = {};
+    const s32 count = kSensors[sensor].handles;
+    hidGetSixAxisSensorHandles(handles, count,
+                               style == KARTPAD_INPUT_HANDHELD ? HidNpadIdType_Handheld : NpadOf(player),
+                               static_cast<HidNpadStyleTag>(kSensors[sensor].tag));
+    motion.handle[sensor] = handles[count - 1];  // a pair: its right Joy-Con
+    const Result rc = hidStartSixAxisSensor(motion.handle[sensor]);
+    std::fprintf(stderr, "[input] player %u: %s motion sensor started, rc=0x%x\n", player + 1,
+                 kSensors[sensor].name, rc);
+    motion.started[sensor] = true;
   }
   HidSixAxisSensorState state{};
-  if (hidGetSixAxisSensorStates(motion.handle[side], &state, 1) == 0 ||
-      !(state.attributes & HidSixAxisSensorAttribute_IsConnected)) {
+  const size_t states = hidGetSixAxisSensorStates(motion.handle[sensor], &state, 1);
+  if (states == 0 || !(state.attributes & HidSixAxisSensorAttribute_IsConnected)) {
+    if (!motion.logged) {
+      motion.logged = true;
+      std::fprintf(stderr, "[input] player %u: no motion reading (handle 0x%x, %zu state(s), attributes 0x%x)\n",
+                   player + 1, motion.handle[sensor].type_value, states, state.attributes);
+    }
     return false;
   }
   const HidVector& h = state.acceleration;
-  const float x = leftJoyCon ? -h.x : h.x, y = h.z, z = leftJoyCon ? -h.y : h.y;
+  // Held level in front of the player: right, away from the player.
+  float right = h.x, away = h.y;
+  if (style == KARTPAD_INPUT_JOYCON_SIDEWAYS) {
+    right = leftJoyCon ? -h.y : h.y;
+    away = leftJoyCon ? h.x : -h.x;
+  }
+  const float x = -away, y = h.z, z = -right;
   const float length2 = x * x + y * y + z * z;
   if (!std::isfinite(length2) || length2 == 0.0f || length2 > 64.0f) return false;  // beyond the sensor's 8 g
   acc[0] = x;
   acc[1] = y;
   acc[2] = z;
-  if (!motion.logged) {
+  if (!motion.logged || state.sampling_number / 2000 != motion.logBlock) {  // then every ~10 s (200 Hz)
     motion.logged = true;
-    std::fprintf(stderr, "[input] player %u: motion controls: Joy-Con %+.2f %+.2f %+.2f g -> Wii Remote %+.2f %+.2f %+.2f "
-                 "(held level: 0 -1 0)\n", player + 1, h.x, h.y, h.z, x, y, z);
+    motion.logBlock = state.sampling_number / 2000;
+    std::fprintf(stderr, "[input] player %u: motion controls: %s %+.2f %+.2f %+.2f g -> Wii Remote %+.2f %+.2f %+.2f "
+                 "(held level: 0 -1 0)\n", player + 1, kSensors[sensor].name, h.x, h.y, h.z, x, y, z);
   }
   return true;
 }
@@ -474,7 +503,8 @@ void ReassignPads(const char* when) {
   ConfigureHid();
   InitializePads();
   for (Motion& motion : g_motion) {
-    motion.started[0] = motion.started[1] = motion.logged = false;  // start the sensors again
+    for (bool& started : motion.started) started = false;  // start the sensors again
+    motion.logged = false;
   }
   char line[256];
   int length = std::snprintf(line, sizeof(line), "[input] %s:", when);
@@ -544,10 +574,10 @@ bool KartPadMobileReadClassicInputForPlayer(
   snapshot->leftStickX = NormalizeStick(stick.x);
   snapshot->leftStickY = NormalizeStick(stick.y);
   snapshot->connected = 1;
-  if (style == KARTPAD_INPUT_JOYCON_SIDEWAYS && mapping.motion != 0) {
+  if (g_motion[player].on) {
     remote |= RemoteDpad(snapshot->leftStickX, snapshot->leftStickY);
     float* acc = snapshot->acc;  // level until the sensor reads
-    ReadRemoteAcc(player, left, acc);
+    ReadRemoteAcc(player, style, left, acc);
     const float flick = FlickG(g_motion[player], (remote & kShake) != 0);
     if (flick != 0.0f) {
       const float length = std::sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
@@ -564,8 +594,7 @@ bool KartPadMobileIsMotionRemote(unsigned int player) {
   Lock lock;
   EnsureReady();
   bool left = false;
-  const int style = UpdatePad(player, &left);
-  return style == KARTPAD_INPUT_JOYCON_SIDEWAYS && g_mapping[player][style].motion != 0;
+  return UpdatePad(player, &left) >= 0 && g_motion[player].on;
 }
 
 // The system controller applet for players 1-4 (pairs, sideways Joy-Cons, Pro Controllers). Blocks
@@ -685,7 +714,7 @@ int KartPadInputGetMotion(unsigned int player) {
   if (player >= kPlayers) return 0;
   Lock lock;
   EnsureReady();
-  return g_mapping[player][KARTPAD_INPUT_JOYCON_SIDEWAYS].motion;
+  return g_motion[player].on ? 1 : 0;
 }
 
 void KartPadInputSetMotion(unsigned int player, int on) {
@@ -694,7 +723,7 @@ void KartPadInputSetMotion(unsigned int player, int on) {
   {
     Lock lock;
     EnsureReady();
-    g_mapping[player][KARTPAD_INPUT_JOYCON_SIDEWAYS].motion = on != 0 ? 1 : 0;
+    g_motion[player].on = on != 0;
     text = MappingText();
   }
   SaveMapping(text);

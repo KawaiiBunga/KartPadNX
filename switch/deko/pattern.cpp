@@ -223,9 +223,10 @@ void pattern_draw() {
     const NamedShader* vs = shader_cache_named("dk_test_pattern.vs_main");
     const NamedShader* fs = shader_cache_named("dk_test_pattern.fs_main");
     Draw d;
-    if (vs && fs) {
-        d.vs = &vs->shader;
-        d.fs = &fs->shader;
+    if (vs && fs && shader_usable(vs->entry) && shader_usable(fs->entry)) {
+        code_make_visible();
+        d.vs = &vs->entry->shader;
+        d.fs = &fs->entry->shader;
         for (const SlotBinding& b : vs->bindings)
             if (b.kind == SlotBinding::Kind::Storage) d.ssbo = b.slot;
         for (const SlotBinding& b : fs->bindings)

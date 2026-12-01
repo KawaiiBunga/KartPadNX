@@ -40,7 +40,9 @@ constexpr uint32_t kStreamSliceSize = 8u << 20;    // per frame: the renderer's 
 constexpr uint32_t kCmdSliceSize = 4u << 20;       // per frame: command memory
 constexpr uint32_t kCmdChunk = 64u << 10;          // fed at frame_begin, then as the command buffer asks
 constexpr uint32_t kImageChunkSize = 32u << 20;    // bound unused space retained across scenes
-constexpr uint32_t kCodeSize = 32u << 20;          // shader code (DKSH), bump allocated, never freed
+// shader code (DKSH), bump allocated, never freed; a shader loads here at its first draw (shader_usable), so
+// it holds what one session drew, which a session playing many Retro Rewind courses can take past 32 MiB
+constexpr uint32_t kCodeSize = 64u << 20;
 constexpr uint32_t kImageDescriptors = 8192, kSamplerDescriptors = 1024;
 constexpr uint32_t kQueueCommandMemory = 1u << 20; // the queue's own command memory
 // Thread priorities: 0x3B at most. SwitchWakerHD's first deko3d NRO died at start on a thread created
@@ -205,6 +207,7 @@ struct WorkStats {
     uint64_t barriers = 0, barriersSkipped = 0, passes = 0, passPixels = 0, draws = 0;
     uint64_t texUploads = 0, texUploadBytes = 0, bufUploads = 0, bufUploadBytes = 0;
     uint64_t bufToTex = 0, bufToTexBytes = 0, texToTex = 0, texToTexPixels = 0, texToBuf = 0, bufToBuf = 0;
+    uint64_t clears = 0, clearPixels = 0;  // render pass load-op clears (colour and depth each count)
 };
 extern WorkStats g_work;
 
@@ -238,9 +241,8 @@ void shader_cache_init(uint32_t gxConfigVersion);
 // when absent.
 struct ShaderEntry;
 struct NamedShader {
-    DkShader shader;
     std::vector<SlotBinding> bindings;
-    ShaderEntry* entry = nullptr;  // its registry entry (Ready)
+    ShaderEntry* entry = nullptr;  // its registry entry (Compiled or Ready: draw through shader_usable)
 };
 const NamedShader* shader_cache_named(const char* name);
 const char* shader_cache_status();  // a short line for the test pattern's legend
@@ -255,7 +257,8 @@ void shader_note_stage(const std::string& key, ShaderStage stage, uint64_t hash,
                        const std::vector<SlotBinding>& slots);
 
 // One stage's shader. state: Missing (no GLSL yet), Queued / Compiling (the uam worker has it),
-// Compiled (DKSH waiting for the render worker's load budget), Ready (loaded: `shader` is valid),
+// Compiled (DKSH in RAM, from the caches or uam, loaded at its first draw within the render worker's
+// load budget), Ready (loaded: `shader` is valid),
 // Failed (uam refused it; the draws that need it stay skipped).
 enum class ShaderState : uint8_t { Missing, Queued, Compiled, Ready, Failed };
 struct ShaderEntry {

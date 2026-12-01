@@ -7,7 +7,7 @@ struct KartPadMobileClassicInputSnapshot {
   float leftStickX = 0.0f;
   float leftStickY = 0.0f;
   int connected = 0;
-  // Switch motion controls (controls.cfg pN.sideways.motion = on, one Joy-Con): the game gets a
+  // Switch motion controls (controls.cfg pN.motion = on, any controller): the game gets a
   // sideways Wii Remote instead. buttons are then its WPAD_BUTTON_* bits, acc its accelerometer
   // in KPADStatus.acc's frame (g; held level: 0, -1, 0), and the sticks are unused.
   int remote = 0;
@@ -67,8 +67,10 @@ void KartPadInputSetTarget(unsigned int player, int style, int source, int targe
 // The stick that steers: 0 left, 1 right; -1 for one Joy-Con, which has one stick.
 int KartPadInputGetSteeringStick(unsigned int player, int style);
 void KartPadInputSetSteeringStick(unsigned int player, int style, int stick);
-// Motion controls for player N's lone sideways Joy-Con (0 off, the default; 1 on): it reaches the
-// game as a sideways Wii Remote, so tilting steers and shaking does tricks and wheelies.
+// Motion controls for player N (0 off, the default; 1 on): whatever controller they hold (Pro
+// Controller, Joy-Con pair, handheld, one Joy-Con sideways) reaches the game as a sideways Wii
+// Remote, so tilting it like a wheel steers, A (the mapped accelerate button) is 2, and shaking
+// does tricks and wheelies.
 int KartPadInputGetMotion(unsigned int player);
 void KartPadInputSetMotion(unsigned int player, int on);
 void KartPadInputResetMapping(unsigned int player, int style);

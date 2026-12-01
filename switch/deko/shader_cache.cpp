@@ -1,10 +1,10 @@
 // The DKSH cache at start (dk.h): initial_dksh_cache.bin, packed by builder/deko-training.py from
 // console sessions and shipped in RomFS (romfs:/deko/, switch/cmake/FullApp.cmake; a copy next to the
 // NRO, COS_SWITCH_NRO_DIR, is the fallback), is read whole, its compiler id checked against this build's (a stale file is ignored as a whole), and
-// every compiled shader is copied into the code block and initialized. One "[dk] shader cache:" line
-// says what came in and how long it took. The shaders go into the registry of shaders.cpp (by stage
-// and GLSL hash, Ready), the module records map Aurora's shader hashes to them, and the named records
-// are the fixed shaders (clear, copy conversions, palette conversions, present, the test pattern).
+// every compiled shader is kept in RAM until its first draw loads it into the code block (shader_usable).
+// One "[dk] shader cache:" line says what came in and how long it took. The shaders go into the registry
+// of shaders.cpp (by stage and GLSL hash, Compiled), the module records map Aurora's shader hashes to
+// them, and the named records are the pipeline stages and the fixed shaders (clear, copy conversions, palette conversions, present, the test pattern).
 #include "dk.h"
 
 #include "dksh_file.h"
@@ -71,26 +71,29 @@ void shader_cache_init(uint32_t gxConfigVersion) {
         snprintf(g_status, sizeof g_status, "initial_dksh_cache.bin stale (compiler id)");
         return;
     }
-    size_t loaded = 0, refused = 0;
-    const uint32_t codeBefore = code_used();
-    for (const DkshShaderRecord& r : file.shaders) {
+    // Kept Compiled in RAM: shader_usable loads each into the code block at its first draw, so the seed
+    // can outgrow the 32 MiB block as long as one session's draws fit.
+    size_t kept = 0, duplicates = 0;
+    uint64_t keptBytes = 0;
+    for (DkshShaderRecord& r : file.shaders) {
         if (r.dksh.empty()) continue;
         ShaderEntry* e = shader_entry(r.stage, r.glslHash);
-        if (e->state.load() != ShaderState::Ready &&
-            code_load(e->shader, r.dksh.data(), uint32_t(r.dksh.size()), "cached DKSH")) {
-            e->state.store(ShaderState::Ready);
-            loaded++;
-        } else {
-            refused++;
+        if (e->state.load() != ShaderState::Missing) {
+            duplicates++;
+            continue;
         }
+        keptBytes += r.dksh.size();
+        e->dksh = std::move(r.dksh);
+        e->state.store(ShaderState::Compiled);
+        kept++;
     }
     shader_cache_add_names(file);
     const uint64_t t2 = now_ns();
-    dklog("shader cache: %s: %.2f MiB read in %.0f ms; %s; %zu loaded into code memory in %.0f ms (%u KiB, %.0f%% of "
-          "the %u MiB block)%s",
-          kCachePath, double(data.size()) / 1048576.0, double(t1 - t0) / 1e6, dksh_file_summary(stats).c_str(), loaded,
-          double(t2 - t1) / 1e6, (code_used() - codeBefore) >> 10, 100.0 * code_used() / kCodeSize, kCodeSize >> 20,
-          refused ? " (some refused: see above)" : "");
+    dklog("shader cache: %s: %.2f MiB read in %.0f ms; %s; %zu kept in RAM (%.2f MiB) in %.0f ms, loaded into code "
+          "memory at first draw (%u KiB of the %u MiB block used)%s",
+          kCachePath, double(data.size()) / 1048576.0, double(t1 - t0) / 1e6, dksh_file_summary(stats).c_str(), kept,
+          double(keptBytes) / 1048576.0, double(t2 - t1) / 1e6, code_used() >> 10, kCodeSize >> 20,
+          duplicates ? " (duplicate records skipped)" : "");
     for (const char* name : {"dk_test_pattern.vs_main", "dk_test_pattern.fs_main"}) {
         auto it = g_named.find(name);
         if (it == g_named.end()) {
@@ -105,7 +108,7 @@ void shader_cache_init(uint32_t gxConfigVersion) {
         }
         dklog("shader cache: %s: %s", name, slots.empty() ? "no bindings" : slots.c_str());
     }
-    snprintf(g_status, sizeof g_status, "%zu DKSH loaded in %.0f ms from initial_dksh_cache.bin", loaded,
+    snprintf(g_status, sizeof g_status, "%zu DKSH read in %.0f ms from initial_dksh_cache.bin", kept,
              double(t2 - t0) / 1e6);
 }
 
@@ -117,8 +120,8 @@ const NamedShader* shader_cache_named(const char* name) {
 void shader_cache_add_names(const DkshFile& file) {
     for (const auto& n : file.named) {
         ShaderEntry* e = shader_entry(n.stage, n.glslHash);
-        if (e->state.load() == ShaderState::Ready)
-            g_named[n.name] = NamedShader{e->shader, n.bindings, e};
+        const ShaderState s = e->state.load();
+        if (s == ShaderState::Compiled || s == ShaderState::Ready) g_named[n.name] = NamedShader{n.bindings, e};
     }
 }
 
