@@ -12,7 +12,7 @@ comments) and is read once at startup. Without the file every key has its defaul
   placement, kept for A/B runs. Placement keys are documented at the top of
   `switch/src/perf_switch.cpp`.
 
-94 keys.
+96 keys.
 
 | Key | Kind | Default | Read in |
 |---|---|---|---|
@@ -60,6 +60,7 @@ comments) and is read once at startup. Without the file every key has its defaul
 | `gpu_light_barriers` | opt | `0` | `switch/deko/backend_commands.cpp` (`barrier`) |
 | `gpu_max_aniso` | setting | `4` | `build/wiicompiled-fpscr/runtime/src/main.cpp` |
 | `gpu_l2_trim` | opt | `1` | `switch/deko/backend_commands.cpp:421`, `switch/deko/backend_commands.cpp:453` |
+| `gpu_submit_kickoff` | opt | `1` | `switch/deko/backend_commands.cpp:1291` |
 | `gpu_timing` | opt | `0` | `switch/deko/backend_commands.cpp:486` |
 | `gpu_zcull` | opt | `0` | `switch/deko/device.cpp:684` |
 | `guest_mask` | setting | `0x2` | `switch/src/perf_switch.cpp:192` |
@@ -106,7 +107,8 @@ comments) and is read once at startup. Without the file every key has its defaul
 | `snd_host_ticks` | opt | `1` | `build/wiicompiled-fpscr/runtime/src/hle/audio/ax_mix.cpp:774`, `build/wiicompiled-fpscr/runtime/src/hle/os/os_host_thread.cpp:664` |
 | `snd_pin` | setting | `1` | `switch/src/perf_switch.cpp:529` |
 | `snd_prio` | setting | `0x28` | `switch/src/perf_switch.cpp:487` |
-| `texture_cmpr_bc1` | setting | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gfx/texture_convert.cpp:610` |
+| `texture_cmpr_bc1` | setting | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gfx/texture_convert.cpp:676` |
+| `texture_compact_intensity` | setting | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gfx/texture_convert.cpp:689` |
 | `uam_any_core` | opt | `1` | `switch/deko/shaders.cpp:181` |
 | `worker_mask` | setting | `0` | `switch/src/perf_switch.cpp:199` |
 | `ztex_skip` | opt | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gx/command_processor.cpp:2208`, `build/wiicompiled-fpscr/aurora-main/lib/gx/command_processor.cpp:2328` |

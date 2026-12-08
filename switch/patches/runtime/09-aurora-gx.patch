@@ -1423,6 +1423,15 @@ diff --git a/aurora-main/lib/dolphin/gx/GXGeometry.cpp b/aurora-main/lib/dolphin
    if (vtxfmt < GX_VTXFMT0 || vtxfmt >= GX_MAX_VTXFMT || attr < GX_VA_POS || attr >= GX_VA_MAX_ATTR) {
      return true;
    }
+@@ -181,7 +190,7 @@
+   } else {
+     SET_REG_FIELD(0, __gx->vcdLo, 2, 11, 0);
+   }
+-  if (aurora::gx::fifo::in_display_list() || auroraStateChanged || __gx->vcdLo != oldVcdLo ||
++  if (auroraStateChanged || aurora::gx::fifo::in_display_list() || __gx->vcdLo != oldVcdLo ||
+       __gx->vcdHi != oldVcdHi || __gx->hasNrms != oldHasNrms || __gx->hasBiNrms != oldHasBiNrms ||
+       __gx->nrmType != oldNrmType) {
+     __gx->dirtyState |= 8;
 @@ -190,7 +199,7 @@
  
  void GXSetSourceVtxDesc(GXAttr attr, GXAttrType type) {
@@ -1432,6 +1441,15 @@ diff --git a/aurora-main/lib/dolphin/gx/GXGeometry.cpp b/aurora-main/lib/dolphin
    }
  }
  
+@@ -240,7 +249,7 @@
+   const u32 oldVc = *vc;
+   const bool auroraStateChanged = AuroraVtxAttrFmtDiffers(vtxfmt, attr, cnt, type, frac);
+   SETVAT(va, vb, vc, attr, cnt, type, frac);
+-  if (aurora::gx::fifo::in_display_list() || auroraStateChanged || *va != oldVa || *vb != oldVb ||
++  if (auroraStateChanged || aurora::gx::fifo::in_display_list() || *va != oldVa || *vb != oldVb ||
+       *vc != oldVc) {
+     __gx->dirtyState |= 0x10;
+     __gx->dirtyVAT |= static_cast<u8>(1 << vtxfmt);
 diff --git a/aurora-main/lib/dolphin/gx/GXGet.cpp b/aurora-main/lib/dolphin/gx/GXGet.cpp
 --- a/aurora-main/lib/dolphin/gx/GXGet.cpp
 +++ b/aurora-main/lib/dolphin/gx/GXGet.cpp
@@ -2153,7 +2171,7 @@ diff --git a/aurora-main/lib/gx/fifo.hpp b/aurora-main/lib/gx/fifo.hpp
 diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 --- a/aurora-main/lib/gx/gx.cpp
 +++ b/aurora-main/lib/gx/gx.cpp
-@@ -1,2149 +1,2319 @@
+@@ -1,2149 +1,2371 @@
 -#include "gx.hpp"
 -
 -#include "pipeline.hpp"
@@ -4507,6 +4525,12 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +  u32 sourceSize = 0;
 +  u64 validationRevision = 0;
 +  u64 sourceGeneration = kGuestWriteUntracked;
++  // Streamed sources (see validate_static_texture_source_entry): consecutive validations that found
++  // new bytes, validations left that take a tracked write as new bytes unhashed, and whether `digest`
++  // describes the bytes the texture was built from.
++  u8 changeStreak = 0;
++  u8 skipsLeft = 0;
++  bool hasDigest = true;
 +};
 +
 +struct StaticPaletteTextureSourceEntry {
@@ -4659,8 +4683,19 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +}
 +
 +// A source whose generation still matches the one recorded beside its digest cannot have been written since, so the digest is skipped.
-+static bool validate_static_texture_source_entry(const StaticTextureKey& key,
-+                                                 StaticTextureSourceEntry& entry) noexcept {
++// A failed validation's digest of the new bytes, with the generation read before it, so the
++// replacement entry need not hash the source a second time.
++struct SourceDigest {
++  bool valid = false;
++  u64 digest = 0;
++  u64 generation = kGuestWriteUntracked;
++  u8 changeStreak = 0;
++  u8 skipsLeft = 0;
++  bool hasDigest = true;
++};
++
++static bool validate_static_texture_source_entry(const StaticTextureKey& key, StaticTextureSourceEntry& entry,
++                                                 SourceDigest* computed = nullptr) noexcept {
 +  if (entry.validationRevision == s_staticTextureCacheValidationRevision) {
 +    return true;
 +  }
@@ -4671,9 +4706,28 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +    note_texture_cache_stamp();
 +    return true;
 +  }
-+  if (!source_matches_digest(key.data, dataSize, entry.digest, entry.sourceSize)) {
++  if (key.data == nullptr || dataSize != entry.sourceSize) {
 +    return false;
 +  }
++  // A movie plane holds new bytes at every write. After two changed validations in a row, the next 7
++  // writes count as changes unhashed (a re-decode of the current bytes, never stale output); then one
++  // digest without a compare and one compared, which ends the streak if the bytes stopped changing.
++  if (entry.skipsLeft != 0) {
++    if (computed != nullptr) {
++      *computed = {true, 0, generation, entry.changeStreak, static_cast<u8>(entry.skipsLeft - 1), false};
++    }
++    return false;
++  }
++  const u64 digest = digest_source_bytes(key.data, dataSize);
++  if (!entry.hasDigest || digest != entry.digest) {
++    if (computed != nullptr) {
++      const u8 streak = static_cast<u8>(std::min<u32>(entry.changeStreak + 1u, 255u));
++      const bool skip = entry.hasDigest && streak >= 2 && generation != kGuestWriteUntracked;
++      *computed = {true, digest, generation, streak, static_cast<u8>(skip ? 7 : 0), true};
++    }
++    return false;
++  }
++  entry.changeStreak = 0;
 +  entry.sourceGeneration = generation;
 +  entry.validationRevision = s_staticTextureCacheValidationRevision;
 +  note_texture_cache_stamp();
@@ -4708,10 +4762,25 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +}
 +
 +static StaticTextureSourceEntry make_static_texture_source_entry(const StaticTextureKey& key,
-+                                                                const gfx::TextureHandle& handle) {
++                                                                const gfx::TextureHandle& handle,
++                                                                const SourceDigest& known = {}) {
 +  const u32 dataSize = static_texture_data_size(key);
-+  const u64 generation = guest_write_generation(key.data, dataSize);
 +  note_texture_cache_stamp();
++  if (known.valid) {
++    // Read before the texture was built from the bytes: a write since moves the generation on, so
++    // the next validation digests again.
++    return {
++        .handle = handle,
++        .digest = known.digest,
++        .sourceSize = dataSize,
++        .validationRevision = s_staticTextureCacheValidationRevision,
++        .sourceGeneration = known.generation,
++        .changeStreak = known.changeStreak,
++        .skipsLeft = known.skipsLeft,
++        .hasDigest = known.hasDigest,
++    };
++  }
++  const u64 generation = guest_write_generation(key.data, dataSize);
 +  return {
 +      .handle = handle,
 +      .digest = digest_source_bytes(key.data, dataSize),
@@ -4873,6 +4942,7 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +
 +  const bool canUseSourceCache = canCacheUpload && obj.data != nullptr;
 +  const StaticTextureKey sourceKey = canUseSourceCache ? make_static_texture_key(obj) : StaticTextureKey{};
++  SourceDigest newDigest;
 +  const size_t sourceHash = canUseSourceCache ? absl::Hash<StaticTextureKey>{}(sourceKey) : 0;
 +  if (canUseSourceCache) {
 +    if (auto handle = lookup_static_source_front_cache(sourceKey, sourceHash)) {
@@ -4882,7 +4952,7 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +      return handle;
 +    }
 +    if (auto it = s_staticTextureSourceCache.find(sourceKey); it != s_staticTextureSourceCache.end()) {
-+      if (!validate_static_texture_source_entry(sourceKey, it->second)) {
++      if (!validate_static_texture_source_entry(sourceKey, it->second, &newDigest)) {
 +        s_staticTextureSourceCache.erase(it);
 +        clear_static_source_front_cache();
 +      } else {
@@ -4919,7 +4989,7 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +        absl::erase_if(s_staticTextureSourceCache, [](const auto& item) { return item.second.handle.use_count() <= 1; });
 +        clear_static_source_front_cache();
 +      }
-+      s_staticTextureSourceCache[sourceKey] = make_static_texture_source_entry(sourceKey, handle);
++      s_staticTextureSourceCache[sourceKey] = make_static_texture_source_entry(sourceKey, handle, newDigest);
 +      store_static_source_front_cache(sourceKey, sourceHash, handle);
 +      if (obj.texObjId != 0) {
 +        record_tex_obj_source_key(obj.texObjId, sourceKey);
@@ -6679,7 +6749,7 @@ diff --git a/aurora-main/lib/gx/gx_worker.cpp b/aurora-main/lib/gx/gx_worker.cpp
 new file mode 100644
 --- /dev/null
 +++ b/aurora-main/lib/gx/gx_worker.cpp
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,581 @@
 +#include "gx_worker.hpp"
 +
 +#include "fifo.hpp"
@@ -6711,6 +6781,10 @@ new file mode 100644
 +extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
 +
 +namespace aurora::gx::worker {
++namespace detail {
++constinit std::atomic<bool> g_active{false};
++constinit thread_local bool t_onWorker = false;
++} // namespace detail
 +namespace {
 +
 +// One ring of variable-length records, written only by the guest thread and read
@@ -6778,10 +6852,10 @@ new file mode 100644
 +std::condition_variable g_workerCv;
 +std::condition_variable g_producerCv;
 +
-+std::atomic<bool> g_active{false};
++using detail::g_active;
 +bool g_requested = false;
 +bool g_activationTried = false;
-+thread_local bool t_onWorker = false;
++using detail::t_onWorker;
 +// The ring has exactly one producer: the host thread that activated the worker (the guest thread,
 +// from aurora_begin_frame). append() checks it and logs any other thread once (report_foreign_producer).
 +thread_local bool t_isProducer = false;
@@ -7165,8 +7239,6 @@ new file mode 100644
 +               g_useLEvent ? "levent-manual" : "condvar", static_cast<unsigned long long>(kRescueWaitNs / 1000000));
 +}
 +
-+bool enqueue_mode() noexcept { return !t_onWorker && g_active.load(std::memory_order_relaxed); }
-+bool on_worker() noexcept { return t_onWorker; }
 +uint32_t batch_bytes() noexcept { return g_batchBytes; }
 +
 +void submit_stream(const uint8_t* data, uint32_t size, bool bigEndian) {
@@ -7263,7 +7335,7 @@ diff --git a/aurora-main/lib/gx/gx_worker.hpp b/aurora-main/lib/gx/gx_worker.hpp
 new file mode 100644
 --- /dev/null
 +++ b/aurora-main/lib/gx/gx_worker.hpp
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,127 @@
 +#pragma once
 +
 +// GX decode worker: runs the command processor (fifo::process) and every other
@@ -7278,6 +7350,7 @@ new file mode 100644
 +//
 +// Off (the default) every entry point below is a no-op and callers run inline.
 +
++#include <atomic>
 +#include <cstddef>
 +#include <cstdint>
 +#include <cstring>
@@ -7290,10 +7363,17 @@ new file mode 100644
 +void configure(bool enabled) noexcept;
 +void activate() noexcept;
 +
++namespace detail {
++extern std::atomic<bool> g_active;
++extern constinit thread_local bool t_onWorker;
++} // namespace detail
++
 +// True while commands must be queued instead of executed inline: the worker is
-+// running and the caller is not the worker itself.
-+bool enqueue_mode() noexcept;
-+bool on_worker() noexcept;
++// running and the caller is not the worker itself. Inline: every GX state setter asks.
++inline bool enqueue_mode() noexcept {
++  return !detail::t_onWorker && detail::g_active.load(std::memory_order_relaxed);
++}
++inline bool on_worker() noexcept { return detail::t_onWorker; }
 +// perf.cfg `gxw_batch_kb` in bytes: fifo::drain() hands the producer buffer to the worker only
 +// once it holds at least this much (0 = every drain, the b18 behaviour). fifo::flush() always does.
 +uint32_t batch_bytes() noexcept;
@@ -7507,7 +7587,7 @@ diff --git a/aurora-main/lib/gx/pipeline.hpp b/aurora-main/lib/gx/pipeline.hpp
 diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 --- a/aurora-main/lib/gx/shader.cpp
 +++ b/aurora-main/lib/gx/shader.cpp
-@@ -1,2064 +1,2219 @@
+@@ -1,2064 +1,2232 @@
 -#include "../gfx/common.hpp"
 -
 -#include "../internal.hpp"
@@ -10005,32 +10085,42 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +
 +// KartPad fast TEV: the exact combiner converts every input to a byte, lerps in integers and converts back,
 +// ~80% of a typical two-stage fragment shader's instructions (uam: 106 against 22 for the same math in
-+// floats), which bound the scene pass at higher internal resolutions. A stage whose inputs are already in
-+// [0, 1] (no 8-bit wrap), that clamps and does not scale, is computed as clamp(d + bias +- mix(a, b, c)) in
-+// floats: within one step of 1/255 of the integer result, without the wrap or round trips. Comparison
++// floats), which bound the scene pass at higher internal resolutions. A stage that clamps is computed as
++// clamp((d + bias +- mix(a, b, c)) * scale) in floats: within one step of 1/255 of the integer result (two at
++// scale 4), without the round trips. Register inputs still take their 8-bit wrap first, which lands them in
++// [0, 1] (menu layers lerp between C0/C1 by a texture: exact cost them ~2 ms each at 307 MHz). Comparison
 +// stages and their shaders, and the alpha of a shader with an alpha test, stay exact.
-+static bool tev_fast_stage(GXTevOp op, GXTevScale scale, bool clamp, TevInputs norm) {
-+  return (op == GX_TEV_ADD || op == GX_TEV_SUB) && scale == GX_CS_SCALE_1 && clamp && norm.a && norm.b && norm.c;
++static bool tev_fast_stage(GXTevOp op, bool clamp) { return (op == GX_TEV_ADD || op == GX_TEV_SUB) && clamp; }
++
++// A non-clamping ADD whose result cannot leave [0, 1] (D is zero, no bias, scale 1 or 1/2: a lerp of bytes)
++// clamps to the same value, so it is treated as clamping: fast-eligible, and its register stays normalized.
++static bool tev_clamps(bool clamp, GXTevOp op, GXTevBias bias, GXTevScale scale, bool dZero) {
++  return clamp || (op == GX_TEV_ADD && bias == GX_TB_ZERO && (scale == GX_CS_SCALE_1 || scale == GX_CS_DIVIDE_2) &&
++                   dZero);
 +}
 +
-+static std::string tev_fast_op(GXTevOp op, GXTevBias bias, std::string_view a, std::string_view b,
-+                               std::string_view c, std::string_view d, std::string_view type) {
++static std::string tev_fast_op(GXTevOp op, GXTevBias bias, GXTevScale scale, std::string_view a,
++                               std::string_view b, std::string_view c, std::string_view d, std::string_view type) {
 +  const std::string_view biasExpr = bias == GX_TB_ADDHALF   ? " + (128.0 / 255.0)"sv
 +                                    : bias == GX_TB_SUBHALF ? " - (128.0 / 255.0)"sv
 +                                                            : ""sv;
-+  return fmt::format("clamp({0}{1} {2} mix({3}, {4}, {5}), {6}(0.0), {6}(1.0))", d, biasExpr,
-+                     op == GX_TEV_SUB ? '-' : '+', a, b, c, type);
++  const std::string_view scaleExpr = scale == GX_CS_SCALE_2   ? " * 2.0"sv
++                                     : scale == GX_CS_SCALE_4 ? " * 4.0"sv
++                                     : scale == GX_CS_DIVIDE_2 ? " * 0.5"sv
++                                                               : ""sv;
++  return fmt::format("clamp(({0}{1} {2} mix({3}, {4}, {5})){7}, {6}(0.0), {6}(1.0))", d, biasExpr,
++                     op == GX_TEV_SUB ? '-' : '+', a, b, c, type, scaleExpr);
 +}
 +
 +static std::string tev_color_op(GXTevOp op, GXTevBias bias, GXTevScale scale, bool clamp,
 +                                std::string_view a, std::string_view b, std::string_view c, std::string_view d,
 +                                TevInputs norm, bool fast) {
-+  if (fast) {
-+    return tev_fast_op(op, bias, a, b, c, d, "vec3f"sv);
-+  }
 +  const auto overflow = [](std::string_view reg, bool normalized) {
 +    return normalized ? std::string(reg) : fmt::format("tev_overflow_vec3f({})", reg);
 +  };
++  if (fast) {
++    return tev_fast_op(op, bias, scale, overflow(a, norm.a), overflow(b, norm.b), overflow(c, norm.c), d, "vec3f"sv);
++  }
 +  std::string expr = tev_op(op, bias, scale, overflow(a, norm.a), overflow(b, norm.b), overflow(c, norm.c), d,
 +                            "vec3(0)"sv, "vec3f"sv);
 +  return clamp ? fmt::format("clamp({}, vec3f(0.0), vec3f(1.0))", expr)
@@ -10055,12 +10145,13 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +                                std::string_view a, std::string_view b, std::string_view c, std::string_view d,
 +                                std::string_view colorA, std::string_view colorB, TevInputs norm,
 +                                TevInputs colorNorm, bool fast) {
-+  if (fast) {
-+    return tev_fast_op(op, bias, a, b, c, d, "f32"sv);
-+  }
 +  const auto scalarOverflow = [](std::string_view reg, bool normalized) {
 +    return normalized ? std::string(reg) : fmt::format("tev_overflow_f32({})", reg);
 +  };
++  if (fast) {
++    return tev_fast_op(op, bias, scale, scalarOverflow(a, norm.a), scalarOverflow(b, norm.b), scalarOverflow(c, norm.c),
++                       d, "f32"sv);
++  }
 +  std::string expr;
 +  if (alpha_compare_uses_color_inputs(op)) {
 +    const auto colorOverflow = [](std::string_view reg, bool normalized) {
@@ -10725,10 +10816,12 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +                              colorArgNormalized(stage.colorPass.c)};
 +    const TevInputs alphaNorm{alphaArgNormalized(stage.alphaPass.a), alphaArgNormalized(stage.alphaPass.b),
 +                              alphaArgNormalized(stage.alphaPass.c)};
-+    const bool colorFast =
-+        tevFastAllowed && tev_fast_stage(stage.colorOp.op, stage.colorOp.scale, stage.colorOp.clamp, colorNorm);
-+    const bool alphaFast =
-+        tevFastAlphaAllowed && tev_fast_stage(stage.alphaOp.op, stage.alphaOp.scale, stage.alphaOp.clamp, alphaNorm);
++    const bool colorClamp = tev_clamps(stage.colorOp.clamp, stage.colorOp.op, stage.colorOp.bias,
++                                       stage.colorOp.scale, stage.colorPass.d == GX_CC_ZERO);
++    const bool alphaClamp = tev_clamps(stage.alphaOp.clamp, stage.alphaOp.op, stage.alphaOp.bias,
++                                       stage.alphaOp.scale, stage.alphaPass.d == GX_CA_ZERO);
++    const bool colorFast = tevFastAllowed && tev_fast_stage(stage.colorOp.op, colorClamp);
++    const bool alphaFast = tevFastAlphaAllowed && tev_fast_stage(stage.alphaOp.op, alphaClamp);
 +    std::string colorA = color_arg_reg(stage.colorPass.a, idx, config, stage);
 +    std::string colorB = color_arg_reg(stage.colorPass.b, idx, config, stage);
 +    fragmentFn += fmt::format("\n    // TEV stage {}", idx);
@@ -10743,7 +10836,7 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +    {
 +      std::string_view outReg = regName[stage.colorOp.outReg];
 +      std::string op = tev_color_op(
-+          stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, stage.colorOp.clamp, colorA, colorB,
++          stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, colorClamp, colorA, colorB,
 +          color_arg_reg(stage.colorPass.c, idx, config, stage), color_arg_reg(stage.colorPass.d, idx, config, stage),
 +          colorNorm, colorFast);
 +      fragmentFn += fmt::format("\n    {0} = vec4f({1}, {0}.a);", outReg, op);
@@ -10751,7 +10844,7 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +    {
 +      std::string_view outReg = regName[stage.alphaOp.outReg];
 +      std::string op = tev_alpha_op(
-+          stage.alphaOp.op, stage.alphaOp.bias, stage.alphaOp.scale, stage.alphaOp.clamp,
++          stage.alphaOp.op, stage.alphaOp.bias, stage.alphaOp.scale, alphaClamp,
 +          alpha_arg_reg(stage.alphaPass.a, idx, config, stage), alpha_arg_reg(stage.alphaPass.b, idx, config, stage),
 +          alpha_arg_reg(stage.alphaPass.c, idx, config, stage), alpha_arg_reg(stage.alphaPass.d, idx, config, stage),
 +          colorA, colorB, alphaNorm, colorNorm, alphaFast);
@@ -10759,8 +10852,8 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +    }
 +    // Both ops read their inputs as they were before this stage (the color op writes only .rgb, the alpha
 +    // op only .a), so the flags change after both.
-+    regRgbNormalized[stage.colorOp.outReg] = stage.colorOp.clamp;
-+    regAlphaNormalized[stage.alphaOp.outReg] = stage.alphaOp.clamp;
++    regRgbNormalized[stage.colorOp.outReg] = colorClamp;
++    regAlphaNormalized[stage.alphaOp.outReg] = alphaClamp;
 +  }
 +  {
 +    // The copy into prev below (a last stage writing another register).

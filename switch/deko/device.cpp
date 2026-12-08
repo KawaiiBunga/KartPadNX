@@ -238,6 +238,8 @@ struct Times {
     uint64_t presents = 0, fenceNs = 0, acquireNs = 0, recordNs = 0, submitNs = 0, maxNs = 0;
     uint64_t start = 0;
 } g_times;
+// perf_diag "fw ... acquire": the presenting thread's blocked swapchain dequeues (ns) and presents, never reset
+std::atomic<uint64_t> g_acquireTotalNs{0}, g_presentsTotal{0};
 SubmitStats g_submits;
 uint64_t g_submitsAtStats = 0;
 
@@ -393,6 +395,13 @@ void submit_readback(const char* why) {
 #endif
 }
 
+} // namespace swdk
+extern "C" void kartpad_deko_present_counters(uint64_t* out) {
+    out[0] = swdk::g_acquireTotalNs.load(std::memory_order_relaxed);
+    out[1] = swdk::g_presentsTotal.load(std::memory_order_relaxed);
+}
+namespace swdk {
+
 bool present_acquire(PresentImage* image) {
     // R.width/R.height change only in resize_window, which runs on this (the presenting) thread.
     uint32_t ww, wh;
@@ -420,13 +429,18 @@ void frame_present(PictureFn picture, void* user, const PresentImage* acquired) 
         // dkQueueAcquireImage's second half, at the same point in the queue.
         check_queue("waiting for a swapchain image");
         DkFence fence = acquired->fence;
+        // gpu_timing: the GPU's stall on the swapchain image (the begin mark is submitted ahead of the wait)
+        const bool timed = gpu_timing_begin();
+        if (timed) submit_list();
         dkQueueWaitFence(R.queue, &fence);
+        if (timed) gpu_timing_end("Present acquire wait");
         slot = acquired->slot;
     } else {
         check_queue("acquiring a swapchain image");
         slot = dkQueueAcquireImage(R.queue, g_swapchain);
     }
     const uint64_t t2 = now_ns();
+    const bool presentTimed = gpu_timing_begin();
     if (picture && !g_testPattern) picture(user, 0);
     DkImageView color, depth;
     dkImageViewDefaults(&color, &g_swapImages[slot]);
@@ -447,6 +461,7 @@ void frame_present(PictureFn picture, void* user, const PresentImage* acquired) 
         set_view(0, 0, R.width, R.height);
     }
     if (picture && !g_testPattern) picture(user, 2);
+    if (presentTimed) gpu_timing_end("Present pass");
     if (capture_frame()) capture_image(color, R.width, R.height, DkImageFormat_RGBA8_Unorm, "swapchain");
     frame_end();
     const uint64_t t3 = now_ns();
@@ -467,6 +482,8 @@ void frame_present(PictureFn picture, void* user, const PresentImage* acquired) 
               double(t2 - t1) / 1e6, double(t3 - t2) / 1e6, double(t4 - t3) / 1e6, heap_never_used_mib());
     }
     g_times.acquireNs += t2 - t1 + (acquired ? acquired->acquireNs : 0);
+    g_acquireTotalNs.fetch_add(acquired ? acquired->acquireNs : 0, std::memory_order_relaxed);
+    g_presentsTotal.fetch_add(1, std::memory_order_relaxed);
     g_times.recordNs += (t1 - g_frameOpenNs) + (t3 - t2);
     g_times.submitNs += t4 - t3;
     frame_stats(t4 - g_frameOpenNs);

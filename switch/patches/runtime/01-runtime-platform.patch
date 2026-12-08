@@ -5249,7 +5249,7 @@ diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
 diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 --- a/runtime/src/perf_diag.cpp
 +++ b/runtime/src/perf_diag.cpp
-@@ -13,11 +13,37 @@
+@@ -13,11 +13,40 @@
  #include <vector>
  
  #include "recomp_mod_loader.h"  // RecompMod::g_publishedGuestPc (perf PC sampler)
@@ -5268,6 +5268,9 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +extern "C" void kartpad_dl_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void aurora_switch_gx_worker_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void kartpad_gx_hle_counters(uint64_t* out) __attribute__((weak));
++extern "C" void aurora_switch_frame_worker_counters(uint64_t* out) __attribute__((weak));
++extern "C" void kartpad_deko_gpu_wait_counters(uint64_t* out) __attribute__((weak));
++extern "C" void kartpad_deko_present_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void kartpad_dvd_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void kartpad_ax_split_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void kartpad_snd_host_counters(uint64_t* out) __attribute__((weak));
@@ -5287,7 +5290,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  
  // Part 0 diagnostics collector. See perf_diag.h / docs/AUDIO-PERF-PLAN.md.
  //
-@@ -53,11 +79,21 @@
+@@ -53,11 +82,21 @@
      int      audioQueuedMaxBytes = 0;
      uint64_t audioDrops = 0;
      uint64_t audioUnderruns = 0;
@@ -5309,7 +5312,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  
      void reset() { *this = Interval{}; }
  };
-@@ -152,7 +188,7 @@
+@@ -152,7 +191,7 @@
          "endFrame(ms) mean=%.2f max=%.2f | workerWait ms/s=%.2f max=%.2f viIntervalUs=%llu | "
          "coreMask=0x%x | audioTick ms/s=%.2f mean=%.2f max=%.2f | "
          "audio open=%s rate=%u ch=%u fmt=%d | queue(bytes) mean=%.0f min=%d max=%d limit=%u "
@@ -5318,7 +5321,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          totalFrames, (unsigned long long)iv.framesReal, (unsigned long long)iv.framesBlack,
          meanPeriodMs, minPeriodMs, maxPeriodMs, meanEndFrameMs, maxEndFrameMs, workerWaitMsPerSec,
          maxWorkerWaitMs, (unsigned long long)st.viRetraceUs, st.guestCoreMask, audioTickMsPerSec,
-@@ -160,8 +196,10 @@
+@@ -160,8 +199,10 @@
          st.audioOpenSeen ? (st.audioOpenOk ? "ok" : "FAIL") : "n/a", st.audioRate,
          st.audioChannels, st.audioFormat, meanQueued, iv.audioQueuedMinBytes,
          iv.audioQueuedMaxBytes, st.audioQueueLimit, (unsigned long long)iv.audioUnderruns,
@@ -5331,7 +5334,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
      return std::string(buf);
  }
  
-@@ -259,6 +297,237 @@
+@@ -259,6 +300,273 @@
  
  extern "C" void MkwReportNativeScene() __attribute__((weak));
  
@@ -5480,6 +5483,42 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +        }
 +        std::copy(h, h + 24, lastGxh);
 +    }
++    // Aurora's frame worker (aurora.cpp g_fwStats): cycles, then its wall ms/s sealing, waiting for the
++    // producer's begin_frame, preparing (staging maps wait for the GPU) and encoding; then the producers'
++    // waits for its DONE phase (GXCopyDisp's join, end_frame) and SEALED phase, with their counts.
++    static uint64_t lastFw[9] = {};
++    if (aurora_switch_frame_worker_counters) {
++        uint64_t f[9] = {};
++        aurora_switch_frame_worker_counters(f);
++        auto d = [&](int i) { return static_cast<unsigned long long>(f[i] - lastFw[i]); };
++        auto ms = [&](int i) { return (f[i] - lastFw[i]) / 1e6; };
++        std::snprintf(part, sizeof(part),
++                      " | fw cyc=%llu seal/begin/prep/enc ms/s=%.1f/%.1f/%.1f/%.1f done-wait ms/s=%.1f n=%llu"
++                      " sealed-wait ms/s=%.1f n=%llu",
++                      d(0), ms(1), ms(2), ms(3), ms(4), ms(5), d(6), ms(7), d(8));
++        line += part;
++        std::copy(f, f + 9, lastFw);
++        // the frame worker's blocked GPU fence waits (deko memory.cpp: slot prewait + frame_begin)
++        static uint64_t lastGpu[2] = {};
++        if (kartpad_deko_gpu_wait_counters) {
++            uint64_t w[2] = {};
++            kartpad_deko_gpu_wait_counters(w);
++            std::snprintf(part, sizeof(part), " gpu-wait ms/s=%.1f n=%llu", (w[0] - lastGpu[0]) / 1e6,
++                          static_cast<unsigned long long>(w[1] - lastGpu[1]));
++            line += part;
++            std::copy(w, w + 2, lastGpu);
++        }
++        // the presenting thread's blocked swapchain dequeues (deko device.cpp present_acquire)
++        static uint64_t lastPresent[2] = {};
++        if (kartpad_deko_present_counters) {
++            uint64_t c[2] = {};
++            kartpad_deko_present_counters(c);
++            std::snprintf(part, sizeof(part), " acquire ms/s=%.1f presents=%llu", (c[0] - lastPresent[0]) / 1e6,
++                          static_cast<unsigned long long>(c[1] - lastPresent[1]));
++            line += part;
++            std::copy(c, c + 2, lastPresent);
++        }
++    }
 +    // DVD reads (dvd_contract.h): synchronous reads on the game thread and their time, then the
 +    // read-ahead: requests served from a prefetched block (and how many waited for one in flight),
 +    // blocks fetched in the background, and handle-cache (re)opens.
@@ -5569,7 +5608,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  void ReporterLoop() {
      State& st = S();
      int reportCounter = 0;
-@@ -275,6 +544,7 @@
+@@ -275,6 +583,7 @@
              oneShot = FormatReport(snapshot, st);
          }
          WriteLine(oneShot);
@@ -5577,7 +5616,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          std::string pcLine = DrainPcReport(st);
          if (!pcLine.empty()) {
              WriteLine(pcLine);
-@@ -343,7 +613,17 @@
+@@ -343,7 +652,17 @@
      detail::State& st = detail::S();
      const auto now = detail::Clock::now();
      std::lock_guard<std::mutex> lock(st.mutex);
@@ -5595,7 +5634,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          ++st.iv.framesReal;
      } else {
          ++st.iv.framesBlack;
-@@ -355,6 +635,10 @@
+@@ -355,6 +674,10 @@
          st.iv.periodSumUs += us;
          if (us < st.iv.periodMinUs) st.iv.periodMinUs = us;
          if (us > st.iv.periodMaxUs) st.iv.periodMaxUs = us;
@@ -5606,7 +5645,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
      }
      st.haveLastPresent = true;
      st.lastPresent = now;
-@@ -419,6 +703,17 @@
+@@ -419,6 +742,17 @@
      ++st.iv.audioUnderruns;
  }
  
@@ -5624,7 +5663,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  void NoteAxBlocksPushed(int count) {
      if (count <= 0) return;
      detail::State& st = detail::S();
-@@ -432,6 +727,12 @@
+@@ -432,6 +766,12 @@
      ++st.iv.axTickCaps;
  }
  

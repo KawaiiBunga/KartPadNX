@@ -1,7 +1,7 @@
 diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 --- a/aurora-main/lib/aurora.cpp
 +++ b/aurora-main/lib/aurora.cpp
-@@ -1,1932 +1,2011 @@
+@@ -1,1932 +1,2044 @@
 -#include <aurora/aurora.h>
 -
 -#ifdef AURORA_ENABLE_GX
@@ -2202,6 +2202,17 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +
 +FrameWorkerState g_frameWorker;
 +
++// perf_diag's "fw" stats (aurora_switch_frame_worker_counters): cycles; the worker's wall ns in seal,
++// waiting for the producer's begin_frame, prepare and encode; producer waits for DONE and SEALED.
++enum FwStat { FwCycles, FwSealNs, FwBeginWaitNs, FwPrepareNs, FwEncodeNs, FwDoneWaitNs, FwDoneWaits,
++              FwSealedWaitNs, FwSealedWaits, FwStatCount };
++std::atomic<uint64_t> g_fwStats[FwStatCount]{};
++inline uint64_t fw_now_ns() noexcept {
++  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                   std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++inline void fw_add(FwStat stat, uint64_t by) noexcept { g_fwStats[stat].fetch_add(by, std::memory_order_relaxed); }
++
 +bool frame_worker_requested() noexcept {
 +#ifdef AURORA_ENABLE_GX
 +  static const bool enabled = [] {
@@ -2306,8 +2317,15 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +
 +void wait_for_frame_worker_private(FrameWorkerPhase phase) noexcept {
 +  constexpr auto kWaitServiceInterval = std::chrono::milliseconds(1);
++  if (frame_worker_phase_reached(phase)) {
++    return;
++  }
++  const uint64_t start = fw_now_ns();
 +  while (!wait_for_frame_worker_private_for(phase, kWaitServiceInterval)) {
 +  }
++  const bool done = phase == FrameWorkerPhase::Done;
++  fw_add(done ? FwDoneWaitNs : FwSealedWaitNs, fw_now_ns() - start);
++  fw_add(done ? FwDoneWaits : FwSealedWaits, 1);
 +}
 +
 +bool wait_for_frame_worker_private_for(FrameWorkerPhase phase, std::chrono::microseconds timeout) noexcept {
@@ -3573,6 +3591,7 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +  SealedFrameContext ctx;
 +  std::vector<PresentationJob> presentationJobs;
 +  bool overlapEncode = false;
++  const uint64_t tStart = fw_now_ns();
 +  {
 +    std::lock_guard gpuLock(g_rendererGpuMutex);
 +    seal_frame_locked(sealedFrame, ctx);
@@ -3584,6 +3603,9 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +  if (!overlapEncode) {
 +    publish_presentations(std::move(presentationJobs), ctx.interpolationActive);
 +  }
++  const uint64_t tSealed = fw_now_ns();
++  fw_add(FwCycles, 1);
++  fw_add(FwSealNs, tSealed - tStart);
 +
 +  {
 +    std::unique_lock lock(g_frameWorker.mutex);
@@ -3597,6 +3619,8 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +  // Preparing the next frame belongs to the SEALED phase: without a fresh pass 0 and mapped
 +  // staging buffers the producer's drain has nowhere to put its commands.
 +  bool imguiNewFrameOwed = false;
++  const uint64_t tBegin = fw_now_ns();
++  fw_add(FwBeginWaitNs, tBegin - tSealed);
 +  const bool prepared = begin_frame_impl(
 +      false, overlapEncode ? ImGuiFramePolicy::Deferred : ImGuiFramePolicy::Immediate,
 +      &imguiNewFrameOwed);
@@ -3610,6 +3634,8 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +    }
 +  }
 +  g_frameWorker.cv.notify_all();
++  const uint64_t tPrepared = fw_now_ns();
++  fw_add(FwPrepareNs, tPrepared - tBegin);
 +
 +  if (overlapEncode) {
 +    // Mutex-free: the producer drains and records the next frame in parallel, taking the renderer
@@ -3627,6 +3653,7 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +    }
 +    g_frameWorker.cv.notify_all();
 +  }
++  fw_add(FwEncodeNs, fw_now_ns() - tPrepared);
 +
 +  record_frame_telemetry();
 +  return true;
@@ -3802,6 +3829,12 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callback) {
 +  aurora::g_frameWorkerWaitCallback.store(callback, std::memory_order_release);
 +}
++extern "C" void aurora_switch_frame_worker_counters(uint64_t* out) {
++  for (int i = 0; i < aurora::FwStatCount; ++i) {
++    out[i] = aurora::g_fwStats[i].load(std::memory_order_relaxed);
++  }
++}
++
 +void aurora_wait_for_frame_worker() {
 +  AURORA_GX_SYNC();
 +  aurora::wait_for_frame_worker();
@@ -4119,15 +4152,19 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
      }
    }
    return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length + padding)};
-@@ -1524,11 +1554,22 @@
+@@ -1524,11 +1554,26 @@
  }
  Range push_verts(const uint8_t* data, size_t length) { return push(g_verts, data, length, 0); }
  Range push_indices(const uint8_t* data, size_t length) { return push(g_indices, data, length, 0); }
 +Range push_offset_indices(ArrayRef<uint16_t> indices, uint16_t base) {
 +  const auto range = map(g_indices, indices.size() * sizeof(uint16_t), 0);
-+  uint8_t* dst = g_indices.data() + range.offset;
-+  for (size_t i = 0; i < indices.size(); ++i) {
-+    const uint16_t value = static_cast<uint16_t>(indices[i] + base);
++  // Vectorized: the destination is write-combined staging, where one 16-bit store per index was slow.
++  uint8_t* __restrict dst = g_indices.data() + range.offset;
++  const uint16_t* __restrict src = indices.data();
++  const size_t count = indices.size();
++#pragma clang loop vectorize(enable) interleave(enable)
++  for (size_t i = 0; i < count; ++i) {
++    const uint16_t value = static_cast<uint16_t>(src[i] + base);
 +    std::memcpy(dst + i * sizeof(value), &value, sizeof(value));
 +  }
 +  return range;
@@ -9819,19 +9856,91 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 diff --git a/aurora-main/lib/gfx/texture.cpp b/aurora-main/lib/gfx/texture.cpp
 --- a/aurora-main/lib/gfx/texture.cpp
 +++ b/aurora-main/lib/gfx/texture.cpp
-@@ -149,7 +149,7 @@
-                                      const char* label) noexcept {
+@@ -82,7 +82,8 @@
+   ZoneScoped;
+ 
+   mips = clamp_mip_count(width, height, mips, label);
+-  auto handle = new_dynamic_texture_2d(width, height, mips, format, label);
++  const bool compact = compact_intensity_format(format, mips, tlut);
++  auto handle = new_dynamic_texture_2d(width, height, mips, format, label, compact);
+   auto& ref = *handle;
+ 
+   ConvertedTexture converted;
+@@ -92,7 +93,7 @@
+       CHECK(ref.mipCount == 1, "new_static_texture_2d[{}]: expected tlut mipCount 1, got {}", label, ref.mipCount);
+       converted = convert_tlut(ref.gxFormat, ref.size.width, data);
+     } else {
+-      converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
++      converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data, compact);
+     }
+     if (!converted.data.empty()) {
+       data = converted.data;
+@@ -146,10 +147,10 @@
+ }
+ 
+ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 gxFormat,
+-                                     const char* label) noexcept {
++                                     const char* label, bool compact) noexcept {
    ZoneScopedS(3);
    mips = clamp_mip_count(width, height, mips, label);
 -  const auto wgpuFormat = to_wgpu(gxFormat);
-+  const auto wgpuFormat = to_wgpu(gxFormat, width, height);
++  const auto wgpuFormat = compact ? compact_intensity_wgpu(gxFormat) : to_wgpu(gxFormat, width, height);
    const wgpu::Extent3D size{
        .width = width,
        .height = height,
+@@ -166,12 +167,17 @@
+   };
+   auto texture = g_device.CreateTexture(&textureDescriptor);
+   const auto viewLabel = fmt::format("{} view", label);
++  wgpu::TextureComponentSwizzleDescriptor swizzle;
+   wgpu::TextureViewDescriptor textureViewDescriptor{
+       .label = viewLabel.c_str(),
+       .format = wgpuFormat,
+       .dimension = wgpu::TextureViewDimension::e2D,
+       .mipLevelCount = mips,
+   };
++  if (compact) {
++    swizzle.swizzle = compact_intensity_swizzle(gxFormat);
++    textureViewDescriptor.nextInChain = &swizzle;
++  }
+   auto textureView = texture.CreateView(&textureViewDescriptor);
+   return std::make_shared<TextureRef>(std::move(texture), std::move(textureView), wgpu::TextureView{}, size, wgpuFormat,
+                                       mips, gxFormat);
+@@ -250,7 +256,9 @@
+ 
+   ConvertedTexture converted;
+   if (ref.gxFormat != InvalidTextureFormat) {
+-    converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
++    const bool compact = compact_intensity_format(ref.gxFormat, ref.mipCount, false) &&
++                         ref.format == compact_intensity_wgpu(ref.gxFormat);
++    converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data, compact);
+     ref.hasArbitraryMips = converted.hasArbitraryMips;
+     if (!converted.data.empty()) {
+       data = converted.data;
+diff --git a/aurora-main/lib/gfx/texture.hpp b/aurora-main/lib/gfx/texture.hpp
+--- a/aurora-main/lib/gfx/texture.hpp
++++ b/aurora-main/lib/gfx/texture.hpp
+@@ -61,7 +61,7 @@
+ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 gxFormat,
+                                     ArrayRef<uint8_t> data, bool tlut, const char* label) noexcept;
+ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 gxFormat,
+-                                     const char* label) noexcept;
++                                     const char* label, bool compact = false) noexcept;
+ TextureHandle new_render_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept;
+ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept;
+ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept;
 diff --git a/aurora-main/lib/gfx/texture_convert.cpp b/aurora-main/lib/gfx/texture_convert.cpp
 --- a/aurora-main/lib/gfx/texture_convert.cpp
 +++ b/aurora-main/lib/gfx/texture_convert.cpp
-@@ -228,10 +228,14 @@
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstring>
+ #include <limits>
+ #include <optional>
+ #include <vector>
+@@ -228,10 +229,14 @@
    { T::decode_texel(std::declval<typename T::Target*>(), std::declval<const typename T::Source*>(), 0u) };
  };
  
@@ -9847,13 +9956,20 @@ diff --git a/aurora-main/lib/gfx/texture_convert.cpp b/aurora-main/lib/gfx/textu
  
    uint32_t w = width;
    uint32_t h = height;
-@@ -248,8 +252,14 @@
+@@ -248,8 +253,21 @@
          for (uint32_t y = 0; y < numRows; ++y) {
            auto* target = targetMip + (baseY + y) * w + baseX;
            const auto n = std::min(w - baseX, T::BlockWidth);
 -          for (uint32_t x = 0; x < n; ++x) {
 -            T::decode_texel(target, in, x);
-+          if (n == T::BlockWidth) {
++          if constexpr (requires { T::RawCopy; }) {
++            // Full rows take the constant-size copy (one load/store) instead of a libc call per 8 bytes.
++            if (n == T::BlockWidth) {
++              std::memcpy(target, in, T::BlockWidth * sizeof(typename T::Target));
++            } else {
++              std::memcpy(target, in, n * sizeof(typename T::Target));
++            }
++          } else if (n == T::BlockWidth) {
 +            for (uint32_t x = 0; x < T::BlockWidth; ++x) {
 +              T::decode_texel(target, in, x);
 +            }
@@ -9864,10 +9980,76 @@ diff --git a/aurora-main/lib/gfx/texture_convert.cpp b/aurora-main/lib/gfx/textu
            }
            in += T::BlockWidth / T::Frac;
          }
-@@ -554,6 +564,67 @@
+@@ -348,6 +366,64 @@
+   }
+ };
+ 
++// Compact intensity decodes (compact_intensity_format): the view swizzle replicates the channels.
++struct TextureDecoderI8R8 {
++  using Source = uint8_t;
++  using Target = uint8_t;
++  static constexpr bool RawCopy = true; // DecodeTiled copies whole block rows
++
++  static constexpr uint32_t Frac = 1;
++  static constexpr uint32_t BlockWidth = 8;
++  static constexpr uint32_t BlockHeight = 4;
++
++  static void decode_texel(Target* target, const Source* in, const uint32_t x) { target[x] = in[x]; }
++};
++
++struct TextureDecoderI4R8 {
++  using Source = uint8_t;
++  using Target = uint8_t;
++
++  static constexpr uint32_t Frac = 2;
++  static constexpr uint32_t BlockWidth = 8;
++  static constexpr uint32_t BlockHeight = 8;
++
++  static void decode_texel(Target* target, const Source* in, const uint32_t x) {
++    target[x] = ExpandTo8<4>(in[x / 2] >> (x & 1 ? 0 : 4) & 0xf);
++  }
++};
++
++struct RG8 {
++  uint8_t r;
++  uint8_t g;
++};
++
++struct TextureDecoderIA4RG8 {
++  using Source = uint8_t;
++  using Target = RG8;
++
++  static constexpr uint32_t Frac = 1;
++  static constexpr uint32_t BlockWidth = 8;
++  static constexpr uint32_t BlockHeight = 4;
++
++  static void decode_texel(Target* target, const Source* in, const uint32_t x) {
++    target[x].r = ExpandTo8<4>(in[x] & 0xf);
++    target[x].g = ExpandTo8<4>(in[x] >> 4);
++  }
++};
++
++// GX bytes (alpha, intensity) copied as they are: R = alpha, G = intensity.
++struct TextureDecoderIA8RG8 {
++  using Source = uint16_t;
++  using Target = uint16_t;
++  static constexpr bool RawCopy = true;
++
++  static constexpr uint32_t Frac = 1;
++  static constexpr uint32_t BlockWidth = 4;
++  static constexpr uint32_t BlockHeight = 4;
++
++  static void decode_texel(Target* target, const Source* in, const uint32_t x) { target[x] = in[x]; }
++};
++
+ struct TextureDecoderC4 {
+   using Source = uint8_t;
+   using Target = uint16_t;
+@@ -554,7 +630,107 @@
    return buf;
  }
  
+-ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
 +// CMPR tiles hold four DXT1 blocks; each becomes one BC1 block in row-major order.
 +static ByteBuffer BuildBC1FromCMPR(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
 +  size_t total = 0;
@@ -9929,10 +10111,83 @@ diff --git a/aurora-main/lib/gfx/texture_convert.cpp b/aurora-main/lib/gfx/textu
 +  return enabled && webgpu::g_bcTexturesSupported && width % 4 == 0 && height % 4 == 0;
 +}
 +
- ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
++bool compact_intensity_format(u32 gxFormat, uint32_t mips, bool tlut) noexcept {
++#if defined(AURORA_GFX_DEKO3D)
++  static const bool enabled = [] {
++#ifdef AURORA_PLATFORM_SWITCH
++    if (kartpad_perf_int) {
++      return kartpad_perf_int("texture_compact_intensity", 1) != 0;
++    }
++#endif
++    return true;
++  }();
++  if (!enabled || tlut || mips != 1) {
++    return false;
++  }
++  return gxFormat == GX_TF_I4 || gxFormat == GX_TF_I8 || gxFormat == GX_TF_IA4 || gxFormat == GX_TF_IA8;
++#else
++  (void)gxFormat;
++  (void)mips;
++  (void)tlut;
++  return false;
++#endif
++}
++
++wgpu::TextureFormat compact_intensity_wgpu(u32 gxFormat) noexcept {
++  return gxFormat == GX_TF_I4 || gxFormat == GX_TF_I8 ? wgpu::TextureFormat::R8Unorm : wgpu::TextureFormat::RG8Unorm;
++}
++
++wgpu::TextureComponentSwizzle compact_intensity_swizzle(u32 gxFormat) noexcept {
++  using S = wgpu::ComponentSwizzle;
++  switch (gxFormat) {
++  case GX_TF_IA4:
++    return {.r = S::R, .g = S::R, .b = S::R, .a = S::G}; // R = intensity, G = alpha
++  case GX_TF_IA8:
++    return {.r = S::G, .g = S::G, .b = S::G, .a = S::R}; // R = alpha, G = intensity
++  default:
++    return {.r = S::R, .g = S::R, .b = S::R, .a = S::R}; // I4, I8
++  }
++}
++
++ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data,
++                                 bool compact) {
    const uint32_t maxMips = max_texture_mip_count(width, height);
    const uint32_t safeMips = std::clamp(mips, 1u, maxMips);
-@@ -616,12 +687,20 @@
+   if (safeMips != mips) {
+@@ -573,6 +749,32 @@
+     return {};
+   }
+ 
++  if (compact) {
++    ByteBuffer packed;
++    switch (format) {
++      DEFAULT_FATAL("convert_texture: no compact form of texture format {}", format);
++    case GX_TF_I4:
++      packed = DecodeTiled<TextureDecoderI4R8>(width, height, mips, data);
++      break;
++    case GX_TF_I8:
++      packed = DecodeTiled<TextureDecoderI8R8>(width, height, mips, data);
++      break;
++    case GX_TF_IA4:
++      packed = DecodeTiled<TextureDecoderIA4RG8>(width, height, mips, data);
++      break;
++    case GX_TF_IA8:
++      packed = DecodeTiled<TextureDecoderIA8RG8>(width, height, mips, data);
++      break;
++    }
++    return {
++        .format = compact_intensity_wgpu(format),
++        .width = width,
++        .height = height,
++        .mips = mips,
++        .data = std::move(packed),
++    };
++  }
++
+   ByteBuffer converted;
+   switch (format) {
+     DEFAULT_FATAL("convert_texture: unknown texture format {}", format);
+@@ -616,12 +818,20 @@
      converted = BuildRGBA8FromGCN(width, height, mips, data);
      break;
    case GX_TF_CMPR:
@@ -9977,6 +10232,22 @@ diff --git a/aurora-main/lib/gfx/texture_convert.hpp b/aurora-main/lib/gfx/textu
  struct ConvertedTexture {
    wgpu::TextureFormat format;
    uint32_t width;
+@@ -25,7 +36,14 @@
+   bool hasArbitraryMips = false;
+ };
+ 
+-ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data);
++// deko3d: single-level I4/I8 textures as R8 and IA4/IA8 as RG8, sampled through a view swizzle
++// (compact_intensity_swizzle) instead of expanded to RGBA8; perf.cfg texture_compact_intensity 0 = RGBA8.
++// Palettes (tlut) and mipped textures (arb_mip_check reads RGBA8) keep RGBA8.
++bool compact_intensity_format(u32 gxFormat, uint32_t mips, bool tlut) noexcept;
++wgpu::TextureFormat compact_intensity_wgpu(u32 gxFormat) noexcept;
++wgpu::TextureComponentSwizzle compact_intensity_swizzle(u32 gxFormat) noexcept;
++ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data,
++                                 bool compact = false);
+ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint32_t height, uint32_t mips,
+                                          ArrayRef<uint8_t> textureData, GXTlutFmt tlutFormat, uint16_t tlutEntries,
+                                          ArrayRef<uint8_t> tlutData);
 diff --git a/aurora-main/lib/imgui.cpp b/aurora-main/lib/imgui.cpp
 --- a/aurora-main/lib/imgui.cpp
 +++ b/aurora-main/lib/imgui.cpp
@@ -11875,3 +12146,18 @@ diff --git a/aurora-main/lib/window.cpp b/aurora-main/lib/window.cpp
      push_future_resize_event();
    }
  }
+@@ -798,6 +853,14 @@
+       aspect = static_cast<float>(nativeWidth) / static_cast<float>(nativeHeight);
+       return true;
+     }
++#if defined(__SWITCH__)
++    // KartPad: the per-thread cached size (get_window_size). SDL_GetWindowSizeInPixels goes through SDL's
++    // property table, whose newlib rwlock broadcasts a condition variable (a kernel call) on every unlock.
++    if (const auto size = get_window_size(); size.native_fb_width > 0 && size.native_fb_height > 0) {
++      aspect = static_cast<float>(size.native_fb_width) / static_cast<float>(size.native_fb_height);
++      return true;
++    }
++#endif
+     int width = 0;
+     int height = 0;
+     if (SDL_GetWindowSizeInPixels(g_window, &width, &height) && width > 0 && height > 0) {

@@ -221,6 +221,10 @@ void list_start_barrier();
 // has finished. frame_open calls gpu_timing_frame_start; frame_stats logs gpu_timing_report.
 void gpu_timing_frame_start();
 void gpu_timing_report(double presents);
+// frame_present's own GPU segments: a timed pass from gpu_timing_begin to gpu_timing_end(label). Begin
+// returns false (nothing recorded) when gpu_timing is off.
+bool gpu_timing_begin();
+void gpu_timing_end(const char* label);
 
 // ---- the renderer's own shaders, embedded DKSH compiled by uam at build time (shaders/*.glsl)
 enum ShaderId { kTextVs, kTextFs, kShaderCount };

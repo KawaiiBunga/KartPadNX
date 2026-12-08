@@ -222,6 +222,17 @@ void memory_init() {
     add_chunk(kImageChunkSize);  // the first image heap chunk now: its size shows in the set-up cost
 }
 
+// GPU fence waits that blocked (perf_diag "fw ... gpu-wait"): ns and count, prewait + frame_begin.
+static std::atomic<uint64_t> g_gpuWaitNs{0}, g_gpuWaits{0};
+static void note_gpu_wait(uint64_t t0) {
+    g_gpuWaitNs.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    g_gpuWaits.fetch_add(1, std::memory_order_relaxed);
+}
+extern "C" void kartpad_deko_gpu_wait_counters(uint64_t* out) {
+    out[0] = g_gpuWaitNs.load(std::memory_order_relaxed);
+    out[1] = g_gpuWaits.load(std::memory_order_relaxed);
+}
+
 void slot_prewait(uint64_t frame) {
     Slot& s = g_slots[frame % kFrames];
     {
@@ -230,7 +241,9 @@ void slot_prewait(uint64_t frame) {
         if (!s.fenced || s.frame + kFrames != frame || dkFenceWait(&s.fence, 0) == DkResult_Success) return;
     }
     // outside the lock as in frame_begin, which repeats the wait (with its error handling) once this returns
+    const uint64_t t0 = now_ns();
     dkFenceWait(&s.fence, 2'000'000'000ll);
+    note_gpu_wait(t0);
 }
 
 void frame_begin(uint64_t frame) {
@@ -246,7 +259,9 @@ void frame_begin(uint64_t frame) {
             if (r != DkResult_Success) {
                 // waits outside the lock (frame_done polls meanwhile): the fence is not rewritten
                 // before this frame's own submit
+                const uint64_t t0 = now_ns();
                 r = dkFenceWait(&s.fence, 2'000'000'000ll);
+                note_gpu_wait(t0);
             }
             if (r == DkResult_Success) break;
             dklog("frame %llu: the GPU has not finished frame %llu after %d s (result %d)%s", (unsigned long long)frame,

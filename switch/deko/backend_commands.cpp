@@ -477,6 +477,7 @@ constexpr uint32_t kTimingSlots = 8, kTimingMarks = 256;  // a course load recor
 constexpr uint16_t kMarkBegin = 0xFFFF, kMarkFrame = 0xFFFE;
 struct TimingSlot {
   DkFence fence{};
+  uint64_t frame = 0;
   bool pending = false, drawTimed = false;
   uint32_t marks = 0;
   std::array<uint16_t, kTimingMarks> label{};
@@ -515,14 +516,18 @@ struct Timing {
   std::unordered_map<std::string, uint16_t> ids;
   std::vector<PassTotal> totals;
   uint64_t frames = 0, dropped = 0, overflow = 0, spanNs = 0, passNs = 0, maxSpanNs = 0;
+  // GPU idle between frames: the previous frame's last timestamp to this frame's first.
+  uint64_t prevFrame = 0, prevLast = 0, gapNs = 0, gapFrames = 0, maxGapNs = 0;
 } timing;
 bool timing_enabled() {
   static const bool on = kartpad_opt && kartpad_opt("gpu_timing", 0) != 0;
   return on;
 }
 uint64_t timing_value(uint32_t slot, uint32_t mark) {
-  // A report is 16 bytes: the counter value, then the GPU timestamp (nanoseconds).
-  return reinterpret_cast<volatile const uint64_t *>(timing.reports.cpu)[(slot * kTimingMarks + mark) * 2 + 1];
+  // A report is 16 bytes: the counter value, then the GPU timestamp in GPU ticks (dkTimestampToNs: x625/384;
+  // reports before 2026-12-08 printed raw ticks, 1.63x too small).
+  return dkTimestampToNs(
+      reinterpret_cast<volatile const uint64_t *>(timing.reports.cpu)[(slot * kTimingMarks + mark) * 2 + 1]);
 }
 void timing_read(uint32_t index) {
   TimingSlot &s = timing.slots[index];
@@ -538,6 +543,13 @@ void timing_read(uint32_t index) {
   const uint64_t first = timing_value(index, 0), last = timing_value(index, s.marks - 1);
   if (last <= first)
     return;
+  if (timing.prevFrame != 0 && s.frame == timing.prevFrame + 1 && first > timing.prevLast) {
+    timing.gapNs += first - timing.prevLast;
+    timing.maxGapNs = std::max(timing.maxGapNs, first - timing.prevLast);
+    ++timing.gapFrames;
+  }
+  timing.prevFrame = s.frame;
+  timing.prevLast = last;
   ++timing.frames;
   timing.spanNs += last - first;
   timing.maxSpanNs = std::max(timing.maxSpanNs, last - first);
@@ -600,7 +612,7 @@ void draw_timing_read() {
   auto &d = drawTiming;
   const auto *v = reinterpret_cast<volatile const uint64_t *>(d.reports.cpu);
   for (size_t i = 0; i < d.info.size(); ++i) {
-    const uint64_t a = v[(2 * i) * 2 + 1], b = v[(2 * i + 1) * 2 + 1];
+    const uint64_t a = dkTimestampToNs(v[(2 * i) * 2 + 1]), b = dkTimestampToNs(v[(2 * i + 1) * 2 + 1]);
     if (b < a)
       continue;
     const DrawInfo &info = d.info[i];
@@ -635,6 +647,7 @@ void swdk::gpu_timing_frame_start() {
   t.current = uint32_t(R.frame % kd::kTimingSlots);
   kd::timing_read(t.current);
   t.slots[t.current].marks = 0;
+  t.slots[t.current].frame = R.frame + 1;
   t.active = true;
   // gpu_timing 2: the per-draw frame (see kd::DrawTiming)
   auto &d = kd::drawTiming;
@@ -662,6 +675,17 @@ void swdk::gpu_timing_frame_start() {
   kd::timing_mark(nullptr, kd::kMarkFrame);
 }
 
+bool swdk::gpu_timing_begin() {
+  if (!kd::timing.active)
+    return false;
+  kd::timing_mark(nullptr);
+  return true;
+}
+void swdk::gpu_timing_end(const char *label) {
+  const std::string name(label);
+  kd::timing_mark(&name);
+}
+
 void swdk::gpu_timing_report(double presents) {
   auto &t = kd::timing;
   if (!kd::timing_enabled() || t.frames == 0)
@@ -681,13 +705,16 @@ void swdk::gpu_timing_report(double presents) {
                   t.names[order[i]].c_str(), double(p.ns) / f / 1e6, double(p.count) / f, double(p.maxNs) / 1e6);
     top += item;
   }
+  const double gaps = double(t.gapFrames ? t.gapFrames : 1);
   dklog("GPU time per frame (%llu of %.0f frames read, %llu dropped, %llu mark overflows): frame span %.2f ms "
-        "(max %.2f), render passes %.2f ms; %s",
+        "(max %.2f), idle before frame %.2f ms (max %.2f), render passes %.2f ms; %s",
         (unsigned long long)t.frames, presents, (unsigned long long)t.dropped, (unsigned long long)t.overflow,
-        double(t.spanNs) / f / 1e6, double(t.maxSpanNs) / 1e6, double(t.passNs) / f / 1e6, top.c_str());
+        double(t.spanNs) / f / 1e6, double(t.maxSpanNs) / 1e6, double(t.gapNs) / gaps / 1e6,
+        double(t.maxGapNs) / 1e6, double(t.passNs) / f / 1e6, top.c_str());
   for (auto &p : t.totals)
     p = {};
   t.frames = t.dropped = t.overflow = t.spanNs = t.passNs = t.maxSpanNs = 0;
+  t.gapNs = t.gapFrames = t.maxGapNs = 0;
   auto &d = kd::drawTiming;
   if (d.frames == 0)
     return;
@@ -1285,7 +1312,14 @@ void __wrap_wgpuQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer *b) {
   kd::open();
   for (size_t i = 0; i < n; ++i)
     kd::required(kd::commands, b[i], __func__).first->run();
-  swdk::submit("Aurora queue submit");
+  // Kick the GPU off now: dkQueueSubmitCommands only queues, so without a flush the frame's passes
+  // waited for the presenter's dkQueuePresentImage at boundary + 6.5 ms (hw-gpu11: menus at
+  // GPU span + ~8 ms per frame, 46-52 fps with 11-13 ms of GPU work). perf.cfg gpu_submit_kickoff 0: old.
+  static const bool kickoff = !kartpad_opt || kartpad_opt("gpu_submit_kickoff", 1) != 0;
+  if (kickoff)
+    swdk::submit_readback("Aurora queue submit");
+  else
+    swdk::submit("Aurora queue submit");
 #ifdef COS_DK_GPU_FLUSHES
   kd::gpu_operation_queue_submitted();
 #endif
