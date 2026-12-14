@@ -103,3 +103,5 @@ builder/prof-report.py
 builder/perf-log-summary.py
 builder/pgo-gen.py
 /Vault
+CLAUDE.md
+docs/OPTIMIZATION-PLAN-2026-11.md
