@@ -563,7 +563,7 @@ diff --git a/runtime/src/hle/gx/gx_cp_decode.h b/runtime/src/hle/gx/gx_cp_decode
 diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 --- a/runtime/src/hle/gx/gx_dl.cpp
 +++ b/runtime/src/hle/gx/gx_dl.cpp
-@@ -1,1544 +1,2120 @@
+@@ -1,1544 +1,2167 @@
 -#include "gx_internal.h"
 -#include "gx_stream_common.h"
 -#include "gx_cp_decode.h"
@@ -2245,9 +2245,22 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +
 +extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
 +
++// perf.cfg flags on the per-display-list path, read once and then with a plain load: a function-local
++// `static const bool x = kartpad_opt(...)` pays a thread-safe-init guard (acquire load) on every call.
++// Racing first reads store the same value.
++static inline bool ReadDlOpt(int8_t& cache, const char* key, int fallback, bool withoutConfig) {
++    int8_t v = cache;
++    if (v < 0) [[unlikely]] {
++        v = kartpad_opt != nullptr ? (kartpad_opt(key, fallback) != 0) : withoutConfig;
++        cache = v;
++    }
++    return v != 0;
++}
++
 +static bool CanSubmitLytDrawDirect(int texCoordCount, const uint32_t* colors) {
 +    // perf.cfg `lyt_direct` (default 1): 0 = every nw4r::lyt quad takes the display-list packet path.
-+    static const bool directEnabled = kartpad_opt == nullptr || kartpad_opt("lyt_direct", 1) != 0;
++    static int8_t s_opt_lyt_direct = -1;
++    const bool directEnabled = ReadDlOpt(s_opt_lyt_direct, "lyt_direct", 1, true);
 +    if (!directEnabled) {
 +        return false;
 +    }
@@ -2355,7 +2368,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +
 +    // perf.cfg `gx_diag 1`: once per second, how many lyt quads were drawn and the 2D state the
 +    // first one saw (projection, viewport, scissor, its rectangle and colour).
-+    static const bool diag = kartpad_opt != nullptr && kartpad_opt("gx_diag", 0) != 0;
++    static int8_t s_opt_gx_diag = -1;
++    const bool diag = ReadDlOpt(s_opt_gx_diag, "gx_diag", 0, false);
 +    if (diag) {
 +        static uint32_t quads = 0;
 +        static uint64_t windowStart = 0;
@@ -2589,7 +2603,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// writes, nested lists included, so the snapshot is now taken right before the first one. A list
 +// without CP writes leaves the state untouched and needs no snapshot and no restore.
 +static bool DlLazySnapshotEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_lazy_snapshot", 1) != 0;
++    static int8_t s_opt_dl_lazy_snapshot = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_lazy_snapshot, "dl_lazy_snapshot", 1, false);
 +    return enabled;
 +}
 +
@@ -2744,7 +2759,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +};
 +
 +static bool DlFrontCacheEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_front_cache", 1) != 0;
++    static int8_t s_opt_dl_front_cache = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_front_cache, "dl_front_cache", 1, false);
 +    return enabled;
 +}
 +
@@ -2755,7 +2771,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// ApplyAuroraVtxAttrFmt already memcmps whole rows on the same assumption. A padding difference
 +// could only split one layout into two keys (a scan-cache miss), never merge two layouts.
 +static bool DlRawLayoutHashEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_raw_layout_hash", 1) != 0;
++    static int8_t s_opt_dl_raw_layout_hash = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_raw_layout_hash, "dl_raw_layout_hash", 1, false);
 +    return enabled;
 +}
 +
@@ -2766,7 +2783,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// per display list). Any other mutation moves vtxStateGeneration past the cached generation and
 +// forces a full recompute, so a part hash is never trusted across an unrecorded change.
 +static bool DlRowLayoutHashEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_row_layout_hash", 1) != 0;
++    static int8_t s_opt_dl_row_layout_hash = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_row_layout_hash, "dl_row_layout_hash", 1, false);
 +    return enabled;
 +}
 +
@@ -3198,7 +3216,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +constexpr unsigned kDlClassCacheBits = 12;
 +
 +static bool DlClassCacheEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_class_cache", 1) != 0;
++    static int8_t s_opt_dl_class_cache = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_class_cache, "dl_class_cache", 1, false);
 +    return enabled;
 +}
 +
@@ -3487,7 +3506,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +extern "C" uint64_t AuroraGXGetPackedVtxDesc();
 +
 +static bool DlVcdPackedCheckEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_vcd_packed", 1) != 0;
++    static int8_t s_opt_dl_vcd_packed = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_vcd_packed, "dl_vcd_packed", 1, false);
 +    return enabled;
 +}
 +
@@ -3618,7 +3638,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// already matches, so the 312-byte memcmp below (0.9% of a race frame) cannot fail. This is the
 +// same invariant SyncAppliedVtxStateFromHleReal already relies on to skip its republish.
 +static bool DlVatGenerationSkipEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_vat_gen_skip", 1) != 0;
++    static int8_t s_opt_dl_vat_gen_skip = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_vat_gen_skip, "dl_vat_gen_skip", 1, false);
 +    return enabled;
 +}
 +
@@ -3689,7 +3710,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +}
 +
 +static bool DlVatRowMaskEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_vat_row_mask", 1) != 0;
++    static int8_t s_opt_dl_vat_row_mask = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_vat_row_mask, "dl_vat_row_mask", 1, false);
 +    return enabled;
 +}
 +
@@ -3700,7 +3722,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// Slow/cross-page mappings retain their original Contains + GuestToHostPtr
 +// behavior. Never cache pointers across calls or change deferred-read policy.
 +static const uint8_t* DisplayListArrayPointer(uint32_t address, uint32_t bytes) {
-+    static const bool fast = kartpad_opt != nullptr && kartpad_opt("dl_array_resolve", 1) != 0;
++    static int8_t s_opt_dl_array_resolve = -1;
++    const bool fast = ReadDlOpt(s_opt_dl_array_resolve, "dl_array_resolve", 1, false);
 +    if (fast && bytes != 0 && address <= UINT32_MAX - (bytes - 1u)) {
 +        uint8_t* pointer = nullptr;
 +        if (MemoryInline::TryGetPointerFast(address, bytes, pointer)) return pointer;
@@ -3894,7 +3917,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// random slot of a 192 KB table per call; that one cache miss was 0.54% of r39's race. They size
 +// the scan caches and are only needed for that analysis.
 +static bool DlUniqueStatsEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_uniq_stats", 0) != 0;
++    static int8_t s_opt_dl_uniq_stats = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_uniq_stats, "dl_uniq_stats", 0, false);
 +    return enabled;
 +}
 +
@@ -3939,12 +3963,28 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +// memory). Prefetching the first kDlPrefetchLines cache lines on entry overlaps that miss with the
 +// class/scan cache lookups that run before anything reads the list.
 +static bool DlPrefetchEnabled() {
-+    static const bool enabled = kartpad_opt != nullptr && kartpad_opt("dl_prefetch", 1) != 0;
++    static int8_t s_opt_dl_prefetch = -1;
++    const bool enabled = ReadDlOpt(s_opt_dl_prefetch, "dl_prefetch", 1, false);
 +    return enabled;
 +}
 +static uint32_t DlPrefetchLines() {
-+    static const uint32_t lines = kartpad_opt != nullptr ? kartpad_opt("dl_prefetch_lines", 8) : 8;
++    static int32_t s_lines = -1;
++    if (s_lines < 0) [[unlikely]] s_lines = kartpad_opt != nullptr ? static_cast<int32_t>(kartpad_opt("dl_prefetch_lines", 8)) : 8;
++    const uint32_t lines = static_cast<uint32_t>(s_lines);
 +    return lines;
++}
++
++extern "C" void GXCallDisplayListTagged(const void* data, uint32_t nbytes, uint64_t id);
++
++// Identity of the stream handed to Aurora for a list the scan cache has digested: the GX worker keys its
++// merged-run cache on it (command_processor.cpp gx_dl_run_cache). A flattened stream also depends on the
++// layout state it was flattened under. 0 = untagged.
++static uint64_t DlStreamTag(bool digestValid, uint64_t digest, uint32_t nbytes, uint64_t layoutHash,
++                            bool flattened) {
++    if (!digestValid) return 0;
++    uint64_t id = digest ^ (uint64_t{nbytes} * 0x9E3779B97F4A7C15ull);
++    if (flattened) id ^= (layoutHash * 0xC2B2AE3D27D4EB4Full) | 1u;
++    return id != 0 ? id : 1;
 +}
 +
 +static void GX__CallDisplayList_Impl(uint32_t listAddr, uint32_t nbytes) {
@@ -3988,6 +4028,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +                                             classification.hasWriteGeneration)
 +                           : DlScanCacheProbe{};
 +        const DlScanCacheRecord* cached = probe.record;
++        bool streamDigestValid = cached != nullptr && probe.digestValid;
++        uint64_t streamDigest = streamDigestValid ? probe.contentDigest : 0;
 +
 +        // A cache hit reads its scan results in place (copying them out was ~0.5%
 +        // of a race frame in memmove); only a miss fills the local arrays, and it
@@ -4128,6 +4170,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +
 +                const uint64_t contentDigest =
 +                    probe.digestValid ? probe.contentDigest : DlContentDigest(list, nbytes);
++                streamDigest = contentDigest;
++                streamDigestValid = true;
 +                StoreDlScanCache(listAddr, nbytes, scanLayoutHash, contentDigest,
 +                                 probe.writeGeneration, mayContainDraw, entry, std::move(cpWrites),
 +                                 storeFlattened ? flattened.data() : nullptr,
@@ -4150,7 +4194,9 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +                EnsureAuroraFrameActive();
 +                GXMarkFrameWork();
 +                const uint64_t ta = DlTick();
-+                GXCallDisplayList(auroraStream, auroraStreamBytes);
++                GXCallDisplayListTagged(auroraStream, auroraStreamBytes,
++                                        DlStreamTag(streamDigestValid, streamDigest, nbytes, scanLayoutHash,
++                                                    auroraStream != list));
 +                if (g_dlDepth == 1) g_dlDrawAuroraTicks += DlTick() - ta;
 +                // No flip back to GX_DIRECT here
 +                SyncAppliedVtxStateFromHleReal();
@@ -4172,7 +4218,8 @@ diff --git a/runtime/src/hle/gx/gx_dl.cpp b/runtime/src/hle/gx/gx_dl.cpp
 +                EnsureAuroraFrameActive();
 +                GXMarkFrameWork();
 +                const uint64_t ta = DlTick();
-+                GXCallDisplayList(list, nbytes);
++                GXCallDisplayListTagged(list, nbytes,
++                                        DlStreamTag(streamDigestValid, streamDigest, nbytes, scanLayoutHash, false));
 +                if (g_dlDepth == 1) g_dlDrawAuroraTicks += DlTick() - ta;
 +
 +                SyncAppliedVtxStateFromHleReal();
@@ -4737,6 +4784,70 @@ diff --git a/runtime/src/hle/gx/gx_frame.cpp b/runtime/src/hle/gx/gx_frame.cpp
      if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
          BeginNextAuroraFrameWithRetry();
      }
+diff --git a/runtime/src/hle/gx/gx_guest_write_hooks.cpp b/runtime/src/hle/gx/gx_guest_write_hooks.cpp
+--- a/runtime/src/hle/gx/gx_guest_write_hooks.cpp
++++ b/runtime/src/hle/gx/gx_guest_write_hooks.cpp
+@@ -1,5 +1,6 @@
+ #include "gx_guest_write.h"
+ 
++#include "guest_flat_memory.h"
+ #include "memory.h"
+ #include "runtime_log.h"
+ 
+@@ -12,17 +13,20 @@
+ namespace {
+ 
+ // Aurora holds host pointers into guest RAM (GXTexObj::data, GXTlutObj::data,
+-// EFB copy destinations) and has no guest-address concept. Both MEM1 and MEM2
+-// are one contiguous host mapping each - every guest alias of a physical byte
+-// resolves to the same host address - so a single base per bank inverts the
+-// translation exactly.
++// EFB copy destinations) and has no guest-address concept. Each bank is one
++// contiguous host range per view: the backing store (Memory::GetPointer, the same
++// for every alias) and, with the flat guest space, the flat view of each alias
++// (cached, uncached, physical). Aurora gets flat-view pointers too (MEM2 textures
++// at flat base + 0x1xxxxxxx); with only the backing store registered those came
++// back "untracked" and were re-hashed at every validation (4P race: ~8 textures
++// x ~106 KB a frame, 2026-12-13).
+ struct GuestRamAlias {
+     const void* hostBase = nullptr;
+     uint64_t size = 0;
+     uint32_t guestBase = 0;
+ };
+ 
+-std::array<GuestRamAlias, 2> g_aliases{};
++std::array<GuestRamAlias, 8> g_aliases{};
+ 
+ bool HostToGuest(const void* hostPtr, size_t size, uint32_t& outAddr) noexcept {
+     for (const auto& alias : g_aliases) {
+@@ -68,6 +72,16 @@
+ void InstallAuroraHooks() {
+     g_aliases[0] = ResolveAlias(Memory::kMem1CachedBase, Memory::kMem1Size);
+     g_aliases[1] = ResolveAlias(Memory::kMem2CachedBase, Memory::kMem2Size);
++#if defined(__SWITCH__)
++    if (const uint8_t* flat = GuestFlat::LiveFlatGuestBase()) {
++        const uint32_t bases[6] = {Memory::kMem1CachedBase,   Memory::kMem2CachedBase, Memory::kMem1PhysicalBase,
++                                   Memory::kMem2PhysicalBase, Memory::kMem1UncachedBase, Memory::kMem2UncachedBase};
++        for (size_t i = 0; i < 6; ++i) {
++            const size_t size = (i % 2 == 0) ? Memory::kMem1Size : Memory::kMem2Size;
++            g_aliases[2 + i] = {flat + bases[i], static_cast<uint64_t>(size), bases[i]};
++        }
++    }
++#endif
+     if (g_aliases[0].hostBase == nullptr || g_aliases[1].hostBase == nullptr) {
+         // Without both banks a host pointer cannot be classified, so leaving the
+         // hooks uninstalled is the only safe answer: aurora then digests every
+@@ -77,6 +91,10 @@
+                 "disabled\n");
+         return;
+     }
++    for (const auto& alias : g_aliases) {
++        RT_LOGF(RT_TAG_GX, "guest write alias: guest 0x%08X host %p size 0x%llx\n", alias.guestBase, alias.hostBase,
++                static_cast<unsigned long long>(alias.size));
++    }
+     aurora_set_guest_write_hooks(&GuestWriteGenerationHook, &GuestWriteNotifyHook);
+ }
+ 
 diff --git a/runtime/src/hle/gx/gx_hle_thread.cpp b/runtime/src/hle/gx/gx_hle_thread.cpp
 new file mode 100644
 --- /dev/null
@@ -10314,6 +10425,27 @@ diff --git a/runtime/include/aurora_events.h b/runtime/include/aurora_events.h
 +    }
      return true;
  }
+ 
+diff --git a/runtime/include/gx_guest_write.h b/runtime/include/gx_guest_write.h
+--- a/runtime/include/gx_guest_write.h
++++ b/runtime/include/gx_guest_write.h
+@@ -39,10 +39,13 @@
+ 
+ namespace GxGuestWrite {
+ 
+-// Granularity matches the GX resource caches' occupancy maps: 64 KiB, so a
+-// cacheable display list or texture spans only a handful of counters. A false
+-// bump only costs one re-digest, which is exactly the untracked behaviour.
+-inline constexpr uint32_t kGranuleShift = 16; // 64 KiB per granule
++// 4 KiB granules: a false bump costs a full re-digest of the texture or display
++// list, and with 64 KiB granules the per-frame DC flushes of nearby heap data
++// re-hashed textures every frame (XXH3 3.3% of the 4P GX worker, 4p-prof2).
++// A 512 KiB texture now folds 128 counters, still far cheaper than one hash.
++// 1 KiB changed nothing in the 4P race (4p-g17f): the textures still re-hashed are
++// flushed themselves.
++inline constexpr uint32_t kGranuleShift = 12; // 4 KiB per granule
+ inline constexpr uint64_t kTrackedSpan = static_cast<uint64_t>(Memory::kMem2PhysicalEnd);
+ inline constexpr size_t kGranuleCount = static_cast<size_t>(kTrackedSpan >> kGranuleShift);
  
 diff --git a/runtime/include/gx_hle_thread.h b/runtime/include/gx_hle_thread.h
 new file mode 100644

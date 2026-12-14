@@ -1,7 +1,7 @@
 diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 --- a/aurora-main/lib/aurora.cpp
 +++ b/aurora-main/lib/aurora.cpp
-@@ -1,1932 +1,2044 @@
+@@ -1,1932 +1,2045 @@
 -#include <aurora/aurora.h>
 -
 -#ifdef AURORA_ENABLE_GX
@@ -3184,7 +3184,8 @@ diff --git a/aurora-main/lib/aurora.cpp b/aurora-main/lib/aurora.cpp
 +    pass.Draw(3);
 +    pass.End();
 +  }
-+  if (includeImGui) {
++  // An empty overlay pass still costs a render pass on the snapshot (~0.3 ms a frame on HW, hw-gpu12).
++  if (includeImGui && imgui::has_draw_data()) {
 +    const std::array attachments{
 +        wgpu::RenderPassColorAttachment{
 +            .view = image.texture.view,
@@ -4098,7 +4099,23 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
        .clearColor = true,
        .clearDepth = true,
    };
-@@ -1408,10 +1425,19 @@
+@@ -1095,6 +1112,7 @@
+   for (auto& array : gx::g_gxState.arrays) {
+     array.cachedRange = {};
+   }
++  ++gx::g_arrayUploadEpoch;
+   webgpu::clear_present_source_override();
+   end_pipeline_frame();
+ }
+@@ -1154,6 +1172,7 @@
+   for (auto& array : gx::g_gxState.arrays) {
+     array.cachedRange = {};
+   }
++  ++gx::g_arrayUploadEpoch;
+   end_pipeline_frame();
+   if (advanceFrame) {
+     ++g_frameIndex;
+@@ -1408,10 +1427,19 @@
      switch (cmd.type) {
      case CommandType::SetViewport: {
        const auto& vp = cmd.data.setViewport;
@@ -4122,7 +4139,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
        pass.SetViewport(vp.left, vp.top, vp.width, vp.height, minDepth, maxDepth);
      } break;
      case CommandType::SetScissor: {
-@@ -1439,6 +1465,7 @@
+@@ -1439,6 +1467,7 @@
          gx::render(draw.gx, pass, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride);
        } break;
        case ShaderType::Clear:
@@ -4130,7 +4147,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
          clear::render(draw.clear, pass, renderPasses[idx].targetSize, encodeState.currentPipeline);
          break;
        }
-@@ -1482,7 +1509,8 @@
+@@ -1482,7 +1511,8 @@
    return true;
  }
  
@@ -4140,7 +4157,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
    size_t padding = 0;
    if (alignment != 0) {
      const size_t remainder = length % alignment;
-@@ -1496,8 +1524,10 @@
+@@ -1496,8 +1526,10 @@
      target.append_zeroes(alignment);
    } else {
      target.append(data, length);
@@ -4152,7 +4169,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
      }
    }
    return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length + padding)};
-@@ -1524,11 +1554,26 @@
+@@ -1524,11 +1556,26 @@
  }
  Range push_verts(const uint8_t* data, size_t length) { return push(g_verts, data, length, 0); }
  Range push_indices(const uint8_t* data, size_t length) { return push(g_indices, data, length, 0); }
@@ -4180,14 +4197,54 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
  }
  Range push_texture_data(const uint8_t* data, size_t length, u32 bytesPerRow, u32 rowsPerImage) {
    // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
+@@ -1542,6 +1589,14 @@
+   }
+   return range;
+ }
++uint8_t* map_merged_verts(size_t length, Range& range) {
++  range = map(g_verts, length, 0);
++  return g_verts.data() + range.offset;
++}
++uint8_t* map_merged_indices(size_t length, Range& range) {
++  range = map(g_indices, length, 0);
++  return g_indices.data() + range.offset;
++}
+ std::pair<ByteBuffer, Range> map_verts(size_t length) {
+   const auto range = map(g_verts, length, 4);
+   return {ByteBuffer{g_verts.data() + range.offset, range.size}, range};
+@@ -1564,10 +1619,12 @@
+   return {ByteBuffer{g_storage.data() + range.offset, range.size}, range};
+ }
+ 
++uint64_t g_bindGroupCreates = 0;
+ BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor) {
+   const auto id = xxh3_hash(descriptor);
+   const auto it = g_cachedBindGroups.find(id);
+   if (it == g_cachedBindGroups.end()) {
++    ++g_bindGroupCreates;
+     auto bg = wgpu::BindGroup::Acquire(wgpuDeviceCreateBindGroup(g_device.Get(), &descriptor));
+     g_cachedBindGroups.emplace(id, CachedBindGroup{
+                                        .bindGroup = std::move(bg),
 diff --git a/aurora-main/lib/gfx/common.hpp b/aurora-main/lib/gfx/common.hpp
 --- a/aurora-main/lib/gfx/common.hpp
 +++ b/aurora-main/lib/gfx/common.hpp
-@@ -370,6 +370,7 @@
+@@ -234,6 +234,7 @@
+ extern AuroraStats g_stats;
+ extern uint32_t g_drawCallCount;
+ extern uint32_t g_mergedDrawCallCount;
++extern uint64_t g_bindGroupCreates; // bind_group_ref cache misses (perf_diag gxu bg=)
+ extern wgpu::Buffer g_vertexBuffer;
+ extern wgpu::Buffer g_uniformBuffer;
+ extern wgpu::Buffer g_indexBuffer;
+@@ -370,6 +371,11 @@
  Range push_texture_data(const uint8_t* data, size_t length, uint32_t bytesPerRow, uint32_t rowsPerImage);
  std::pair<ByteBuffer, Range> map_verts(size_t length);
  std::pair<ByteBuffer, Range> map_indices(size_t length);
 +Range push_offset_indices(ArrayRef<uint16_t> indices, uint16_t base);
++// Unaligned appends for merged draws, whose vertex and index data must stay contiguous: the caller
++// fills all `length` bytes at the returned pointer.
++uint8_t* map_merged_verts(size_t length, Range& range);
++uint8_t* map_merged_indices(size_t length, Range& range);
  std::pair<ByteBuffer, Range> map_uniform(size_t length);
  std::pair<ByteBuffer, Range> copy_uniform(Range source);
  std::pair<ByteBuffer, Range> map_storage(size_t length);
@@ -8636,7 +8693,7 @@ diff --git a/aurora-main/lib/gfx/pipeline_cache.hpp b/aurora-main/lib/gfx/pipeli
 diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_copy_conv.cpp
 --- a/aurora-main/lib/gfx/tex_copy_conv.cpp
 +++ b/aurora-main/lib/gfx/tex_copy_conv.cpp
-@@ -1,607 +1,609 @@
+@@ -1,607 +1,640 @@
 -#include "tex_copy_conv.hpp"
 -#include "tex_copy_format_contract.hpp"
 -
@@ -9697,6 +9754,7 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +          .buffer =
 +              wgpu::BufferBindingLayout{
 +                  .type = wgpu::BufferBindingType::Uniform,
++                  .hasDynamicOffset = true,
 +              },
 +      },
 +  };
@@ -9723,6 +9781,7 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +          .buffer =
 +              wgpu::BufferBindingLayout{
 +                  .type = wgpu::BufferBindingType::Uniform,
++                  .hasDynamicOffset = true,
 +              },
 +      },
 +  };
@@ -9764,7 +9823,20 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +  g_linearSampler = g_device.CreateSampler(&linearSamplerDescriptor);
 +}
 +
++// KartPad: the uniform binding takes a dynamic offset, so one bind group serves every conversion from the
++// same source view (a 4P race frame ran ~37 conversions from the EFB, each creating and releasing a bind
++// group). Frame worker only. Eight entries, replaced in turn; an entry keeps its view alive until replaced.
++struct CachedBindGroup {
++  WGPUTextureView view = nullptr;
++  WGPUSampler sampler = nullptr;
++  uint64_t size = 0;
++  wgpu::BindGroup bindGroup;
++};
++static std::array<CachedBindGroup, 8> g_cachedBindGroups;
++static size_t g_cachedBindGroupNext = 0;
++
 +void shutdown() {
++  g_cachedBindGroups = {};
 +  g_pipelines.clear();
 +  g_blitPipeline = {};
 +  g_bindGroupLayout = {};
@@ -9773,9 +9845,20 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +  g_linearSampler = {};
 +}
 +
-+static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, const wgpu::RenderPipeline& pipeline) {
++
++static const wgpu::BindGroup& conv_bind_group(const ConvRequest& req) {
++  const bool depth = gx::is_depth_format(req.fmt);
++  const wgpu::Sampler* sampler =
++      depth ? nullptr : (req.sampleFilter == SampleFilter::Linear ? &g_linearSampler : &g_nearestSampler);
++  const WGPUSampler samplerHandle = sampler != nullptr ? sampler->Get() : nullptr;
++  for (const auto& entry : g_cachedBindGroups) {
++    if (entry.bindGroup && entry.view == req.srcView.Get() && entry.sampler == samplerHandle &&
++        entry.size == req.uniformRange.size) {
++      return entry.bindGroup;
++    }
++  }
 +  wgpu::BindGroup bindGroup;
-+  if (gx::is_depth_format(req.fmt)) {
++  if (depth) {
 +    const std::array bindGroupEntries{
 +        wgpu::BindGroupEntry{
 +            .binding = 0,
@@ -9784,7 +9867,6 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +        wgpu::BindGroupEntry{
 +            .binding = 1,
 +            .buffer = g_uniformBuffer,
-+            .offset = req.uniformRange.offset,
 +            .size = req.uniformRange.size,
 +        },
 +    };
@@ -9795,11 +9877,10 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +    };
 +    bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
 +  } else {
-+    const auto& sampler = req.sampleFilter == SampleFilter::Linear ? g_linearSampler : g_nearestSampler;
 +    const std::array bindGroupEntries{
 +        wgpu::BindGroupEntry{
 +            .binding = 0,
-+            .sampler = sampler,
++            .sampler = *sampler,
 +        },
 +        wgpu::BindGroupEntry{
 +            .binding = 1,
@@ -9808,7 +9889,6 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +        wgpu::BindGroupEntry{
 +            .binding = 2,
 +            .buffer = g_uniformBuffer,
-+            .offset = req.uniformRange.offset,
 +            .size = req.uniformRange.size,
 +        },
 +    };
@@ -9819,6 +9899,14 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +    };
 +    bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
 +  }
++  auto& slot = g_cachedBindGroups[g_cachedBindGroupNext++ % g_cachedBindGroups.size()];
++  slot = {req.srcView.Get(), samplerHandle, req.uniformRange.size, std::move(bindGroup)};
++  return slot.bindGroup;
++}
++
++static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, const wgpu::RenderPipeline& pipeline) {
++  const wgpu::BindGroup& bindGroup = conv_bind_group(req);
++  const uint32_t uniformOffset = req.uniformRange.offset;
 +
 +  // KartPad: Load, not Clear. The unblended full-target triangle below writes every pixel (no viewport,
 +  // scissor or discard), so a clear only cost a write of the whole target (11 targets a race frame).
@@ -9837,7 +9925,7 @@ diff --git a/aurora-main/lib/gfx/tex_copy_conv.cpp b/aurora-main/lib/gfx/tex_cop
 +  };
 +  const auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
 +  pass.SetPipeline(pipeline);
-+  pass.SetBindGroup(0, bindGroup);
++  pass.SetBindGroup(0, bindGroup, 1, &uniformOffset);
 +  pass.Draw(3);
 +  pass.End();
 +}
@@ -10262,6 +10350,29 @@ diff --git a/aurora-main/lib/imgui.cpp b/aurora-main/lib/imgui.cpp
    remove_legacy_ini_file(g_config.userPath);
    remove_legacy_ini_file(g_config.cachePath);
    g_imguiLog = std::string{g_config.cachePath} + "/imgui.log";
+@@ -182,6 +186,12 @@
+   g_frameDataBuilt = true;
+ }
+ 
++bool has_draw_data() noexcept {
++  render_frame_data();
++  const auto* data = ImGui::GetDrawData();
++  return data != nullptr && data->TotalVtxCount > 0;
++}
++
+ void render(const wgpu::RenderPassEncoder& pass) noexcept {
+   ZoneScoped;
+   render_frame_data();
+diff --git a/aurora-main/lib/imgui.hpp b/aurora-main/lib/imgui.hpp
+--- a/aurora-main/lib/imgui.hpp
++++ b/aurora-main/lib/imgui.hpp
+@@ -20,4 +20,6 @@
+ // once and every presentation slot replays them. Reset by new_frame.
+ void render_frame_data() noexcept;
+ void render(const wgpu::RenderPassEncoder& pass) noexcept;
++// Builds this frame's draw data if needed; false when the overlay has nothing to draw.
++bool has_draw_data() noexcept;
+ } // namespace aurora::imgui
 diff --git a/aurora-main/lib/sqlite_utils.hpp b/aurora-main/lib/sqlite_utils.hpp
 --- a/aurora-main/lib/sqlite_utils.hpp
 +++ b/aurora-main/lib/sqlite_utils.hpp

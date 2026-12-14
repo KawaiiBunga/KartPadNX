@@ -21,9 +21,16 @@ that https URL in web/site/config.js. web/README.md has the whole setup.
 - --warm-disc: rebuild with the owner's disc whenever Retro Rewind's feed or the release changes,
   so players' builds afterwards are cache hits.
 - Uploads are deleted as soon as their build ends; results after RESULT_HOURS.
+- The launcher's on-console update (device jobs): the console sends main.dol and StaticR.rel from
+  its SD card, the only part of the disc a launcher-only (--nro-only) build reads, and downloads
+  the new mkw-launcher.nro. Its game files stay on the SD card; Retro Rewind's own update zips
+  come from Retro Rewind's CDN, not from here.
+- Players only ever reach the tunnel's address: never this PC's IP. Everything sent back goes
+  through scrub().
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import queue
@@ -57,6 +64,12 @@ RELEASE_POLL = 600
 RELEASE_ASSET = 'KartPadNX-Builder.zip'
 # The pipeline is embedded in the release's exe; these are the same files at the release's tag.
 RELEASE_SCRIPTS = ('aio/pipeline/kpnx_aio.py', 'aio/pipeline/nxtools.py', 'aio/manifest/tools.json')
+# Device jobs: the two files and their hashes (kpnx_aio.py EXPECT_DOL / EXPECT_REL).
+CODE_FILES = {'main.dol': '80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05',
+              'StaticR.rel': '16d9d146112541fefea701ecb5bc1a496f9d50e4a752fbb5b6778e7c6399f67d'}
+CODE_MAX = 16 << 20
+NRO_OUTPUT_SIZE = 256 << 20      # one launcher-only result
+WRONG_GAME = 'This is not Mario Kart Wii PAL (RMCP01) revision 0.'
 
 ARGS = None
 JOBS = {}
@@ -184,17 +197,19 @@ def disc_problem(path):
 
 # ------------------------------------------------------------------------- jobs ---
 
-def new_job(name, size, rr, disc=None):
+def new_job(name, size, rr, disc=None, device=False):
     job_id = secrets.token_urlsafe(18)
     d = ARGS.work / 'jobs' / job_id
     d.mkdir(parents=True)
     ext = Path(name).suffix.lower()
-    job = {'id': job_id, 'token': secrets.token_urlsafe(24), 'size': size, 'rr': rr, 'dir': d,
-           'disc': Path(disc) if disc else d / f'upload{ext}', 'internal': disc is not None,
+    job = {'id': job_id, 'token': secrets.token_urlsafe(24), 'size': size, 'rr': rr, 'dir': d, 'device': device,
+           'disc': Path(disc) if disc else d / ('code' if device else f'upload{ext}'), 'internal': disc is not None,
            'state': 'uploading', 'received': 0, 'touched': time.time(), 'stage': '', 'progress': None,
            'error': None, 'log': collections.deque(maxlen=60), 'rr_version': None, 'out': None,
            'chunks': set(), 'nchunks': (size + CHUNK - 1) // CHUNK}
-    if not job['internal']:
+    if device:
+        job['disc'].mkdir()
+    elif not job['internal']:
         with open(job['disc'], 'wb') as f:
             f.truncate(size)   # chunks arrive in any order and land at their offset
     JOBS[job_id] = job
@@ -229,12 +244,16 @@ def public(job):
     if job['state'] == 'queued':
         position = sum(1 for j in JOBS.values() if j['state'] == 'queued' and j['touched'] <= job['touched'])
     missing = [i for i in range(job['nchunks']) if i not in job['chunks']] if job['state'] == 'uploading' else []
+    extra = {'version': job.get('builder'), 'nro_size': job.get('nro_size'), 'nro_sha256': job.get('nro_sha256')} \
+        if job['device'] else {}
     return {k: job[k] for k in ('id', 'state', 'size', 'received', 'stage', 'progress', 'error', 'rr_version')} | {
-        'queue_position': position, 'log': list(job['log'])[-12:], 'missing': missing}
+        'queue_position': position, 'log': list(job['log'])[-12:], 'missing': missing} | extra
 
 
 def drop_upload(job):
-    if not job['internal']:
+    if job['device']:
+        shutil.rmtree(job['disc'], ignore_errors=True)
+    elif not job['internal']:
         try:
             job['disc'].unlink()
         except FileNotFoundError:
@@ -248,7 +267,7 @@ def run_build(job):
         builder = dict(BUILDER)   # a new release mid-build does not change this one
     job['builder'] = builder.get('tag')
     cmd = [ARGS.python, '-u', str(builder['pipeline']), '--data', str(ARGS.work / 'data'), '--disc', str(job['disc']),
-           '--out', str(out), *builder['args']] + (['--rr'] if job['rr'] else [])
+           '--out', str(out), *builder['args']] + (['--rr'] if job['rr'] else []) + (['--nro-only'] if job['device'] else [])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
                             errors='replace', cwd=REPO)
     for line in proc.stdout:
@@ -272,7 +291,18 @@ def run_build(job):
     proc.wait()
     if proc.returncode != 0 or not (out / 'switch/mkw-launcher.nro').is_file():
         raise RuntimeError(job['error'] or f'the build stopped (exit {proc.returncode})')
+    if job['device']:
+        nro = out / 'switch/mkw-launcher.nro'
+        job['nro_size'], job['nro_sha256'] = nro.stat().st_size, file_sha256(nro)
     job['out'] = out
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
 
 
 def worker():
@@ -280,7 +310,7 @@ def worker():
         job = QUEUE.get()
         job['state'], job['touched'] = 'building', time.time()
         try:
-            problem = disc_problem(job['disc'])
+            problem = None if job['device'] else disc_problem(job['disc'])
             if problem:
                 raise RuntimeError(problem)
             run_build(job)
@@ -301,7 +331,9 @@ def janitor():
         with LOCK:
             for job_id, job in list(JOBS.items()):
                 idle = now - job['touched']
-                stale = (job['state'] == 'uploading' and idle > UPLOAD_IDLE_HOURS * 3600) or \
+                # A console sends ~8 MB at once: its job is abandoned after 10 minutes, not 2 hours.
+                upload_limit = 600 if job['device'] else UPLOAD_IDLE_HOURS * 3600
+                stale = (job['state'] == 'uploading' and idle > upload_limit) or \
                         (job['state'] in ('done', 'failed') and idle > RESULT_HOURS * 3600)
                 if stale:
                     drop_upload(job)
@@ -390,12 +422,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {'error': 'this download link has expired; press Download again'})
             job['touched'] = time.time()
             return self.send_zip(job['out'])
-        m = re.match(r'^/api/jobs/([^/]+)$', path)
+        m = re.match(r'^/api/jobs/([^/]+)(/nro)?$', path)
         if not m:
             return self.reply(404, {'error': 'not found'})
         job = self.job(m.group(1))
-        if job:
-            self.reply(200, public(job))
+        if not job:
+            return
+        if not m.group(2):
+            return self.reply(200, public(job))
+        if not job['device'] or job['state'] != 'done' or not job['out']:
+            return self.reply(409, {'error': 'not ready'})
+        job['touched'] = time.time()
+        nro = job['out'] / 'switch/mkw-launcher.nro'
+        self.send_response(200)
+        self.cors()
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Length', str(nro.stat().st_size))
+        self.end_headers()
+        with open(nro, 'rb') as f:
+            shutil.copyfileobj(f, self.wfile, 1 << 20)
 
     def send_zip(self, root):
         """Streams `root` as a zip: stored (the game files don't compress), Zip64, built on the fly
@@ -439,6 +484,16 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(503, {'error': 'the builder is out of disk space right now'})
                     job = new_job(name, size, bool(req.get('rr', True)))
                 return self.reply(201, {'id': job['id'], 'token': job['token'], 'chunk': CHUNK})
+            if path == '/api/device-jobs':
+                req = self.body_json()
+                with LOCK:
+                    active = sum(j['state'] in ('uploading', 'queued') and not j['internal'] for j in JOBS.values())
+                    if active >= MAX_ACTIVE:
+                        return self.reply(503, {'error': 'the update server is busy; try again in a little while'})
+                    if shutil.disk_usage(ARGS.work).free < NRO_OUTPUT_SIZE + FREE_MARGIN:
+                        return self.reply(503, {'error': 'the update server is out of disk space right now'})
+                    job = new_job('code', 0, bool(req.get('rr', True)), device=True)
+                return self.reply(201, {'id': job['id'], 'token': job['token'], 'files': sorted(CODE_FILES)})
             m = re.match(r'^/api/jobs/([^/]+)/(start|ticket)$', path)
             if not m:
                 return self.reply(404, {'error': 'not found'})
@@ -469,6 +524,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'error': str(e)})
 
     def do_PUT(self):
+        f = re.match(r'^/api/jobs/([^/?]+)/file/([A-Za-z.]+)$', self.path)
+        if f:
+            return self.put_code_file(f.group(1), f.group(2))
         m = re.match(r'^/api/jobs/([^/?]+)/upload\?offset=(\d+)$', self.path)
         if not m:
             return self.reply(404, {'error': 'not found'})
@@ -496,6 +554,36 @@ class Handler(BaseHTTPRequestHandler):
             job['received'] = sum(min(CHUNK, job['size'] - i * CHUNK) for i in job['chunks'])
             job['touched'] = time.time()
         return self.reply(200, {'received': job['received']})
+
+    def put_code_file(self, job_id, name):
+        """A device job's main.dol or StaticR.rel, checked against the one supported game version;
+        the build is queued when both are in."""
+        job = self.job(job_id)
+        if not job:
+            return
+        n = int(self.headers.get('Content-Length') or 0)
+        if not job['device'] or job['state'] != 'uploading' or name not in CODE_FILES or not 0 < n <= CODE_MAX:
+            return self.reply(409, {'error': 'bad upload'})
+        part, h, left = job['disc'] / (name + '.part'), hashlib.sha256(), n
+        with open(part, 'wb') as out:
+            while left:
+                block = self.rfile.read(min(left, 1 << 20))
+                if not block:
+                    return self.reply(400, {'error': 'upload interrupted'})
+                h.update(block)
+                out.write(block)
+                left -= len(block)
+        if h.hexdigest() != CODE_FILES[name]:
+            job['state'], job['error'], job['touched'] = 'failed', WRONG_GAME, time.time()
+            drop_upload(job)
+            return self.reply(400, {'error': WRONG_GAME})
+        part.replace(job['disc'] / name)
+        with LOCK:
+            job['touched'] = time.time()
+            if job['state'] == 'uploading' and all((job['disc'] / k).is_file() for k in CODE_FILES):
+                job['state'] = 'queued'
+                QUEUE.put(job)
+        return self.reply(200, public(job))
 
     def log_message(self, fmt, *args):
         if ARGS.verbose:

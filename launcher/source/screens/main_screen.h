@@ -42,6 +42,7 @@ private:
     int modPage_ = 0;
     bool settingsDirty_ = false;
     bool plusWasHeld_ = false;
+    bool newVersionShown_ = false;        // the "newer release" toast, once per launch
     std::vector<std::string> modNames_;   // Mods tab rows
     bool entered_ = false;                // OnEnter runs again on returning from a sub-screen
 };

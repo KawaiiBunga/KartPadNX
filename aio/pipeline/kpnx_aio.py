@@ -16,6 +16,7 @@ what it was built from in <data>/state and is skipped when nothing changed.
   tools      .NET runtime, CMake, Ninja, nodtool, LLVM 19.1.7, devkitPro target files
   toolkit    prebuilt KartPad-NX parts (aio/toolkit/make-toolkit.py) -> <data>/ws
   disc       nodtool extracts the ISO/WBFS/RVZ; main.dol/StaticR.rel must be PAL RMCP01 rev0
+             (--disc FOLDER with only those two files: --nro-only builds, the launcher's update)
   translate  static recompilation (base, and Retro Rewind with --rr)
   transform  the repo's source passes over the translation
   build      CMake + Ninja + clang -> game NROs
@@ -53,7 +54,7 @@ EXE = '.exe' if IS_WIN else ''
 USER_AGENT = 'KartPadNX-Builder/1.0'
 EXPECT_DOL = '80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05'
 EXPECT_REL = '16d9d146112541fefea701ecb5bc1a496f9d50e4a752fbb5b6778e7c6399f67d'
-BASE_FUNCTION_COUNT = 29065
+BASE_FUNCTION_COUNT = 29064  # 29065 until 0x8051AF84 (setMultiFrame) became a native override (mp_60fps)
 ENTRY = '0x800060A4'
 TRANSFORM_PASSES = ('inject-scene-register-boundary', 'inject-archive-wait-checkpoint',
                     'inject-archive-call-boundary', 'fix-rr-menu-model-flow', 'inject-globe-scene-boundary',
@@ -692,8 +693,28 @@ def stage_toolkit(state, data, key, extract):
     return ws
 
 
+def stage_code_files(state, run, folder):
+    """--disc FOLDER holding only main.dol and StaticR.rel (the launcher's on-console update
+    sends these from the player's SD card): all a --nro-only build reads from the disc. An
+    extracted disc already in the work folder has the same two files, so it is kept."""
+    out = run.ws / 'private/self-build/disc'
+    for name, dest, want in (('main.dol', 'sys/main.dol', EXPECT_DOL), ('StaticR.rel', 'files/rel/StaticR.rel', EXPECT_REL)):
+        src = folder / name
+        if not src.is_file() or sha256_file(src) != want:
+            raise Failure('This is not the supported game version. KartPad-NX needs Mario Kart Wii '
+                          'PAL (RMCP01), revision 0.')
+        if not (out / dest).is_file() or sha256_file(out / dest) != want:
+            (out / dest).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, out / dest)
+    if not state.root.joinpath('disc.done').is_file():
+        state.mark('disc', f'code:{EXPECT_DOL}:{EXPECT_REL}')
+    log('game code OK: Mario Kart Wii PAL rev0')
+
+
 def stage_disc(state, run, disc):
     disc = Path(disc)
+    if disc.is_dir():
+        return stage_code_files(state, run, disc)
     if not disc.is_file():
         raise Failure(f'disc image not found: {disc}')
     out = run.ws / 'private/self-build/disc'
@@ -1424,6 +1445,8 @@ def main():
         return check_system(args)
     if not args.disc:
         ap.error('--disc is required')
+    if args.disc.is_dir() and not args.nro_only:
+        ap.error('--disc FOLDER (just main.dol and StaticR.rel) needs --nro-only: the SD card game files need the disc')
 
     data = args.data.resolve()
     (data / 'logs').mkdir(parents=True, exist_ok=True)

@@ -213,8 +213,22 @@ struct Pass {
   std::shared_ptr<Commands> commands;
   wgpu::TextureView target;
   std::string label;
+  // The group handle last recorded per index and the groupGeneration it was recorded under: binding
+  // the same handle again records only its dynamic offsets (Aurora rebinds the uniform group per draw).
+  std::array<WGPUBindGroup, 4> lastGroups{};
+  std::array<uint64_t, 4> lastGroupsGeneration{};
+  // Set at End when nothing in the pass touches the GPU (no draw or clear): its begin and end are then
+  // skipped at replay, which drops their barrier (perf.cfg gpu_skip_empty_passes, default 1).
+  std::shared_ptr<bool> skip;
+  bool work = false;
 };
 extern std::unordered_map<WGPURenderPassEncoder, Pass> passes;
+// Bumped whenever a bind group is created or dropped (backend_objects.cpp), so a handle Dawn reuses
+// for a new group never matches Pass::lastGroups.
+extern uint64_t groupGeneration;
+// The last pass looked up by handle (under mutex); reset when that pass ends.
+extern WGPURenderPassEncoder lastPassHandle;
+extern Pass *lastPass;
 struct BoundGroup {
   std::shared_ptr<Group> group;
   std::array<uint32_t, 8> offsets{};
@@ -223,6 +237,10 @@ struct State {
   BindingCache bindings;
   std::shared_ptr<Pipeline> pipeline;
   std::array<BoundGroup, 4> groups;
+  // Groups set or changed since bind_stage last ran (bit per group), and the binding-cache generation
+  // it ran under: a draw whose groups are unchanged skips the slot walk (texture/sampler lookups).
+  uint32_t dirtyGroups = ~0u;
+  uint32_t boundBindingGeneration = 0;
   Pipeline *boundPipeline = nullptr;
   bool splitAlphaDirty = false;
   std::shared_ptr<Buffer> index;
@@ -239,9 +257,23 @@ template <class F> void record(WGPUCommandEncoder e, F &&f) {
   Lock l(mutex);
   required(encoders, e, __func__)->emplace_back(std::forward<F>(f));
 }
+inline Pass &pass_for(WGPURenderPassEncoder p) {
+  if (p != lastPassHandle) {
+    lastPass = &required(passes, p, "render pass command");
+    lastPassHandle = p;
+  }
+  return *lastPass;
+}
 template <class F> void record_pass(WGPURenderPassEncoder p, F &&f) {
   Lock l(mutex);
-  required(passes, p, __func__).commands->emplace_back(std::forward<F>(f));
+  pass_for(p).commands->emplace_back(std::forward<F>(f));
+}
+// For commands that make the GPU write: the pass is not empty.
+template <class F> void record_pass_work(WGPURenderPassEncoder p, F &&f) {
+  Lock l(mutex);
+  auto &pass = pass_for(p);
+  pass.work = true;
+  pass.commands->emplace_back(std::forward<F>(f));
 }
 
 // Owned references to Dawn objects a recorded command uses.

@@ -67,6 +67,26 @@ build logs and error messages, and its `Server` header names no Python version. 
 branch holds only the `trycloudflare.com` address. Your PC's own address is still seen by the sites
 it downloads from (GitHub, Retro Rewind's CDN), as with any download.
 
+## Console updates
+
+The launcher's **Settings > Update** uses the same server. It reads the tunnel address from
+`server.txt` on the `builder-url` branch (through GitHub's API, so the address can change on every
+start), checks `/api/status`, then:
+
+1. `POST /api/device-jobs` with `{"rr": true|false}` gets a job id and token.
+2. `PUT /api/jobs/<id>/file/main.dol` and `.../StaticR.rel` (16 MiB cap each; a wrong hash fails
+   the job at once). The pipeline runs with `--nro-only` on just those two files: with the shared
+   cache that's a minute, and the files are deleted when the build ends.
+3. The launcher polls the job, then `GET /api/jobs/<id>/nro` (size and SHA-256 are in the job
+   status, and the launcher checks both) and swaps in the new launcher, keeping the old one as
+   `switch/mkw-launcher/update/mkw-launcher.nro.prev` until the next update.
+
+New Retro Rewind files never come from this server: the launcher downloads Retro Rewind's own
+update zips from `cdn.update.rwfc.net`. A new release on GitHub is picked up by the release
+watcher, so console updates follow your releases without restarting anything. For testing,
+`switch/mkw-launcher/update-server.txt` on the SD card holds another server's address (http
+allowed); with it the launcher skips GitHub and always offers that server's build.
+
 ## How it behaves
 
 - Uploads go in 32 MiB chunks (Cloudflare caps a request at 100 MB) and resume after a dropped

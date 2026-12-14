@@ -315,6 +315,43 @@ extern "C" void kartpad_indirect_profile_record(u32 caller, u32 target) {
 }
 
 namespace {
+// Handheld GPU default (owner, 2026-12-09): Nintendo's 460.8 MHz handheld profile (apm 0x92220008: CPU 1020,
+// GPU 460.8, EMC 1331.2 MHz; retail games ship it, it is not an overclock) instead of the 307.2 MHz default.
+// Set once per session, the way a game sets its profile: docked clocks are untouched, sys-clk and other clock
+// tools still override it whenever they apply their own rates, and nothing re-applies it. Skipped when the
+// handheld profile is not the default or the GPU already runs off its stock rate (a tool set it).
+// perf.cfg gpu_handheld_460 0 leaves the default.
+constexpr u32 kApmHandheldDefault = 0x00020003u, kApmHandheld460 = 0x92220008u;
+bool g_apmRestore = false;
+
+void restore_handheld_profile() {
+  if (g_apmRestore) apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, kApmHandheldDefault);
+}
+
+void apply_handheld_profile(ClkrstSession* gpu) {  // gpu: null when clkrst is unavailable
+  if (kartpad_perf_int("gpu_handheld_460", 1) == 0) return;
+  const char* skip = nullptr;
+  u32 config = 0, gpuHz = 0;
+  ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+  if (R_FAILED(apmInitialize())) {
+    skip = "apm unavailable";
+  } else if (R_FAILED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &config)) ||
+             config != kApmHandheldDefault) {
+    skip = "handheld profile already changed";
+  } else if (gpu && R_SUCCEEDED(apmGetPerformanceMode(&mode)) && R_SUCCEEDED(clkrstGetClockRate(gpu, &gpuHz)) &&
+             gpuHz != 0 && gpuHz / 1000000u != (mode == ApmPerformanceMode_Boost ? 768u : 307u)) {
+    skip = "GPU clock already set by another tool";
+  } else if (R_FAILED(apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, kApmHandheld460))) {
+    skip = "apm refused 0x92220008";
+  } else {
+    g_apmRestore = true;  // the apm session stays open: the profile belongs to it
+    std::atexit(restore_handheld_profile);
+  }
+  std::fprintf(stderr, "[clk] handheld GPU profile: %s (was 0x%08x, GPU %u MHz %s)\n",
+               skip ? skip : "460.8 MHz (apm 0x92220008)", config, gpuHz / 1000000u,
+               mode == ApmPerformanceMode_Boost ? "docked" : mode == ApmPerformanceMode_Normal ? "handheld" : "mode unread");
+}
+
 // clkrst sessions shared by the 1 Hz clock report and the CPU boost (two threads).
 struct Clocks {
   std::mutex mutex;
@@ -328,6 +365,8 @@ struct Clocks {
                R_SUCCEEDED(clkrstOpenSession(&emc, PcvModuleId_EMC, 3)))
                   ? 1
                   : -1;
+      // First use is the boot preload's CPU boost or the first clock report; the boost is applied after this.
+      apply_handheld_profile(state == 1 ? &gpu : nullptr);
     }
     return state == 1;
   }

@@ -1,6 +1,8 @@
 #include "screens/flow.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <sstream>
 
 #include "app/app.h"
 #include "screens/main_screen.h"
@@ -90,6 +92,87 @@ void JobScreen::Finish(app::App& app, bool ok, const std::string& message) {
     message_->SetText(message);
     app.Toast(message, ok ? 2.5f : 4.0f);
     if (done_) done_(ok);
+}
+
+// ---- UpdateScreen ------------------------------------------------------------------------
+
+namespace {
+constexpr ui::Rect kNotes{140, 170, 1000, 404};
+constexpr float kNotesPad = 26.0f;
+}  // namespace
+
+UpdateScreen::UpdateScreen(mkw::UpdateInfo info, std::function<void()> install)
+    : info_(std::move(info)), install_(std::move(install)) {}
+
+void UpdateScreen::OnEnter(app::App& app) {
+    ResetWidgets();
+    Add<ui::Label>("Update available", ui::kDisplay, Align::Center)->rect = {0, 40, ui::kLogicalW, 50};
+    std::string what;
+    if (!info_.version.empty()) what = "KartPadNX " + info_.version + " (you have " + mkw::kLauncherVersion + ")";
+    if (!info_.rrVersion.empty()) {
+        if (!what.empty()) what += "     ";
+        what += "Retro Rewind " + info_.rrVersion + " (you have " + info_.rrInstalled + ")";
+    }
+    Add<ui::Label>(what, ui::kBodyStrong, Align::Center)->rect = {0, 100, ui::kLogicalW, 32};
+    auto* how = Add<ui::Label>("The update server builds it from your game files: a few minutes, longer when it's busy. "
+                               "Game files, saves and settings stay.",
+                               ui::kSmall, Align::Center);
+    how->rect = {0, 136, ui::kLogicalW, 26};
+    how->SetDim(true);
+    Add<ui::Panel>(kNotes, 20.0f);
+    auto* later = Add<ui::Button>(ui::Rect{kCx - 260, 604, 240, 56}, "Later", false, [&app]() { app.Pop(); });
+    auto* now = Add<ui::Button>(ui::Rect{kCx + 20, 604, 240, 56}, "Update now", true, [this, &app]() {
+        app.Pop();
+        if (install_) install_();
+    });
+    Track(later);
+    Track(now);
+    focus_.SetIndex(1);
+    AddHints({{"A", "Select"}, {"B", "Back"}});
+}
+
+void UpdateScreen::Update(app::App& app, const app::Input& in, float dt) {
+    if (in.nav == app::Dir::Up) --scroll_;  // clamped in Draw
+    if (in.nav == app::Dir::Down) ++scroll_;
+    Screen::Update(app, in, dt);
+}
+
+void UpdateScreen::Draw(app::App& app, ui::Canvas& canvas) {
+    Screen::Draw(app, canvas);
+    const ui::Theme th = app.theme();
+    if (lines_.empty()) {  // greedy word wrap; a "- " item's next lines line up under its text
+        const float width = kNotes.w - 2 * kNotesPad;
+        std::istringstream in(info_.notes.empty() ? std::string("No notes for this update.") : info_.notes);
+        for (std::string para; std::getline(in, para);) {
+            const size_t lead = std::min(para.find_first_not_of(' '), para.size());
+            const std::string hang(lead + (para.compare(lead, 2, "- ") == 0 ? 2 : 0), ' ');
+            std::string cur = para.substr(0, lead);
+            bool hasWord = false;
+            std::istringstream words(para);
+            for (std::string w; words >> w;) {
+                const std::string next = hasWord ? cur + " " + w : cur + w;
+                if (hasWord && canvas.TextWidth(ui::kSmall, next) > width) {
+                    lines_.push_back(cur);
+                    cur = hang + w;
+                } else {
+                    cur = next;
+                }
+                hasWord = true;
+            }
+            lines_.push_back(cur);
+        }
+    }
+    const float lineH = canvas.TextHeight(ui::kSmall) * 1.3f;
+    const int visible = static_cast<int>((kNotes.h - 2 * kNotesPad) / lineH);
+    const int maxScroll = std::max(0, static_cast<int>(lines_.size()) - visible);
+    scroll_ = std::clamp(scroll_, 0, maxScroll);
+    for (int i = 0; i < visible && scroll_ + i < static_cast<int>(lines_.size()); ++i) {
+        const std::string& line = lines_[static_cast<size_t>(scroll_ + i)];
+        if (!line.empty()) canvas.Text(ui::kSmall, line, kNotes.x + kNotesPad, kNotes.y + kNotesPad + i * lineH, th.text);
+    }
+    if (maxScroll > 0)
+        canvas.Text(ui::kSmall, scroll_ < maxScroll ? "Up/Down: scroll" : "End of notes", kNotes.x + kNotes.w,
+                    kNotes.y + kNotes.h + 4, th.textFaint, Align::Right);
 }
 
 // ---- ImportScreen ------------------------------------------------------------------------

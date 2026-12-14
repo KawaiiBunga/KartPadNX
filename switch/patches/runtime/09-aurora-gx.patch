@@ -75,7 +75,10 @@ diff --git a/aurora-main/lib/dolphin/gx/GXCpu2Efb.cpp b/aurora-main/lib/dolphin/
 diff --git a/aurora-main/lib/dolphin/gx/GXDispList.cpp b/aurora-main/lib/dolphin/gx/GXDispList.cpp
 --- a/aurora-main/lib/dolphin/gx/GXDispList.cpp
 +++ b/aurora-main/lib/dolphin/gx/GXDispList.cpp
-@@ -3,6 +3,7 @@
+@@ -1,8 +1,10 @@
+ #include "gx.hpp"
+ #include "__gx.h"
++#include "dolphin/gx/GXAurora.h"
  
  #include "../../gx/command_processor.hpp"
  #include "../../gx/fifo.hpp"
@@ -83,7 +86,7 @@ diff --git a/aurora-main/lib/dolphin/gx/GXDispList.cpp b/aurora-main/lib/dolphin
  
  #include <cstring>
  
-@@ -64,6 +65,21 @@
+@@ -64,11 +66,49 @@
      return;
    }
  
@@ -105,7 +108,35 @@ diff --git a/aurora-main/lib/dolphin/gx/GXDispList.cpp b/aurora-main/lib/dolphin
    // Decode the display list immediately while its borrowed resources are valid.
    aurora::gx::fifo::drain();
    aurora::gx::fifo::process(static_cast<const u8*>(data), nbytes, true);
-@@ -81,9 +97,12 @@
+ }
+ 
++// KartPad: GXCallDisplayList for a list the GX HLE has identified by content (scan cache digest). In
++// enqueue mode a small list is preceded in the batch by GX_LOAD_AURORA_DL_TAG, so the GX worker can
++// reuse its merged primitive runs (command_processor.cpp, gx_dl_run_cache). Anything else is untagged.
++void GXCallDisplayListTagged(const void* data, u32 nbytes, u64 id) {
++  const uint32_t batch = aurora::gx::worker::batch_bytes();
++  if (id == 0 || aurora::gx::fifo::in_display_list() || !aurora::gx::worker::enqueue_mode() || batch == 0 ||
++      nbytes >= batch) {
++    GXCallDisplayList(data, nbytes);
++    return;
++  }
++  if (__gx->dirtyState != 0) {
++    __GXSetDirtyState();
++  }
++  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++    __GXSendFlushPrim();
++  }
++  GX_WRITE_AURORA(GX_LOAD_AURORA_DL_TAG);
++  GX_WRITE_U64(id);
++  GX_WRITE_U32(nbytes);
++  aurora::gx::fifo::write_data(data, nbytes);
++  aurora::gx::fifo::drain();
++}
++
+ void GXCallDisplayListLE(const void* data, u32 nbytes) {
+   // Flush any pending dirty state before calling
+   if (__gx->dirtyState != 0) {
+@@ -81,9 +121,12 @@
    }
  
    // Decode little-endian lists separately after finishing the normal FIFO work.
@@ -123,7 +154,7 @@ diff --git a/aurora-main/lib/dolphin/gx/GXDispList.cpp b/aurora-main/lib/dolphin
 diff --git a/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp b/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp
 --- a/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp
 +++ b/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp
-@@ -1,595 +1,673 @@
+@@ -1,595 +1,680 @@
 -#include "gx.hpp"
 -#include "__gx.h"
 -
@@ -903,6 +934,11 @@ diff --git a/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp b/aurora-main/lib/dolp
 +std::vector<CopyTexturePoolEntry> g_copyTexturePool;
 +  // Keep only a few reusable copy targets per destination.
 +constexpr size_t kCopyTexturePoolPerKey = 3;
++// KartPad: small targets keep more. Split screen copies the same destination once per viewport while earlier
++// frames still hold theirs (4P: up to ~12 alive), so with 3 most copies created a texture, its view and a new
++// GX bind group every frame (~17 per 4P frame).
++constexpr size_t kCopyTexturePoolPerSmallKey = 16;
++constexpr u64 kCopyTexturePoolSmallPixels = 512u * 512u;
 +
 +aurora::gfx::TextureHandle acquire_copy_texture(const aurora::gx::GXState::CopyTextureKey& key, u32 width, u32 height,
 +                                                GXTexFmt texCopyFmt) {
@@ -925,7 +961,9 @@ diff --git a/aurora-main/lib/dolphin/gx/GXFrameBuffer.cpp b/aurora-main/lib/dolp
 +  }
 +
 +  auto handle = create_copy_texture(width, height, texCopyFmt);
-+  if (sameKey < kCopyTexturePoolPerKey) {
++  const size_t perKey =
++      u64{width} * height <= kCopyTexturePoolSmallPixels ? kCopyTexturePoolPerSmallKey : kCopyTexturePoolPerKey;
++  if (sameKey < perKey) {
 +    g_copyTexturePool.push_back({key, width, height, handle});
 +  }
 +  return handle;
@@ -1552,9 +1590,12 @@ diff --git a/aurora-main/lib/dolphin/gx/GXTransform.cpp b/aurora-main/lib/dolphi
 diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/command_processor.cpp
 --- a/aurora-main/lib/gx/command_processor.cpp
 +++ b/aurora-main/lib/gx/command_processor.cpp
-@@ -1,8 +1,12 @@
+@@ -1,8 +1,15 @@
 +#include <atomic>
 +#include <cstdio>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
  #include "command_processor.hpp"
  #include "xf_matrix_write.hpp"
  
@@ -1565,15 +1606,16 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
  #include "../gfx/texture_replacement.hpp"
  #include "dolphin/gx/GXAurora.h"
  #include "gx.hpp"
-@@ -15,6 +19,7 @@
+@@ -15,6 +22,8 @@
  #include <tracy/Tracy.hpp>
  
  #include <algorithm>
++#include <climits>
 +#include <cstddef>
  #include <chrono>
  #include <cmath>
  #include <cstdio>
-@@ -23,6 +28,8 @@
+@@ -23,6 +32,8 @@
  #include <optional>
  #include <vector>
  
@@ -1582,7 +1624,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
  namespace aurora::gx::fifo {
  static Module Log("aurora::gx::fifo");
  
-@@ -39,8 +46,8 @@
+@@ -39,8 +50,8 @@
      // Retain the existing incomplete-quad behavior: every started group emits a complete six-index quad.
      buf.resize(((static_cast<u32>(vtxCount) + 3u) / 4u) * 6u);
  
@@ -1593,7 +1635,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
        const u16 idx1 = static_cast<u16>(v + 1);
        const u16 idx2 = static_cast<u16>(v + 2);
        const u16 idx3 = static_cast<u16>(v + 3);
-@@ -398,7 +405,7 @@
+@@ -398,7 +409,7 @@
          break; // padding (0-2)
        }
      }
@@ -1602,7 +1644,129 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
      g_gxState.stateDirty = true;
      return true;
    }
-@@ -1361,7 +1368,21 @@
+@@ -450,6 +461,86 @@
+ }
+ 
+ // Forward declarations for register handlers
++
++// perf_diag's "gxu" stats (aurora_switch_gx_upload_counters), GX worker only: plain counters, read racily.
++static struct {
++  uint64_t unmerged, merged, invalVtx, arrayPushes, arrayBytes, arrayHits, arrayHitBytes, runMerged;
++  uint64_t uniformBytes, uniformPtBytes, uniformLightBytes;
++  uint64_t runCachePrims, runCacheBuilds;
++} s_uploadCounters{};
++
++// The display list being decoded, from GX_LOAD_AURORA_DL_TAG: its identity and where its bytes sit in
++// the buffer process() is decoding. Cleared when process() returns, so a recycled buffer never
++// inherits it.
++static struct {
++  const u8* data = nullptr;
++  u64 id = 0;
++  u32 begin = 0, end = 0;
++} s_dlTag;
++
++// perf.cfg ints on the per-draw path, read once and then with a plain load (a function-local static
++// with a dynamic initializer pays an acquire guard check per call). Racing first reads store the same value.
++static int read_opt(int& cache, const char* key, int fallback) noexcept {
++  int v = cache;
++  if (v == INT_MIN) UNLIKELY {
++    v = kartpad_opt ? kartpad_opt(key, fallback) : fallback;
++    cache = v;
++  }
++  return v;
++}
++
++// perf.cfg gx_merge_run (default 1): merge_draw_run. 0 = one dispatch per primitive as before.
++static bool merge_run_enabled() noexcept {
++  static int value = INT_MIN;
++  return read_opt(value, "gx_merge_run", 1) != 0;
++}
++
++// perf.cfg gx_array_cache (default 1): an indexed vertex array uploaded earlier in the frame is reused
++// while the guest has not written its bytes since (GX guest-write generations: every DC flush, store,
++// invalidate and DMA write bumps its 64 KiB granules). AttrArray::cachedRange remembers only the last
++// array per attribute, so a model drawn once per split-screen viewport re-uploaded its arrays per viewport.
++// 0 = off; 2 = keep entries across GXInvalidateVtxCache too (generation check only).
++static int array_cache_mode() noexcept {
++  static int value = INT_MIN;
++  return read_opt(value, "gx_array_cache", 1);
++}
++
++static gfx::Range upload_array(const AttrArray& array) {
++  if (array_cache_mode() == 0) {
++    ++s_uploadCounters.arrayPushes;
++    s_uploadCounters.arrayBytes += array.size;
++    return gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
++  }
++  struct Entry {
++    const void* data = nullptr;
++    u32 size = 0;
++    u32 epoch = 0;
++    u64 generation = 0;
++    gfx::Range range{};
++  };
++  // A 4P race frame uploads ~1,800 distinct arrays, and display lists sharing an array ask for
++  // different spans of it (the span ends at their highest index): 4096 slots, and an upload of the
++  // same base at least as long serves a shorter request, validated over the uploaded span.
++  static std::array<Entry, 4096> table{};
++  auto& entry = table[(reinterpret_cast<uintptr_t>(array.data) * 0x9E3779B97F4A7C15ull) >> 52];
++  if (entry.data == array.data && entry.size >= array.size && entry.epoch == g_arrayUploadEpoch) {
++    const u64 entryGeneration = guest_write_generation(entry.data, entry.size);
++    if (entryGeneration != kGuestWriteUntracked && entryGeneration == entry.generation) {
++      ++s_uploadCounters.arrayHits;
++      s_uploadCounters.arrayHitBytes += array.size;
++      return {entry.range.offset, array.size};
++    }
++  }
++  const u64 generation = guest_write_generation(array.data, array.size);
++  const auto range = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
++  ++s_uploadCounters.arrayPushes;
++  s_uploadCounters.arrayBytes += array.size;
++  if (generation != kGuestWriteUntracked) {
++    entry = {array.data, array.size, g_arrayUploadEpoch, generation, range};
++  }
++  return range;
++}
++
+ static void handle_bp(u32 value, bool bigEndian);
+ static void handle_cp(u8 addr, u32 value, bool bigEndian);
+ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian);
+@@ -460,10 +551,23 @@
+   ZoneScoped;
+   // Everything decoded here mutates renderer state (GX state, the recorded command lists and the mapped staging buffers), so take the renderer GPU mutex once for the whole drain rather than once per draw command.
+   std::lock_guard gpuLock(aurora::renderer_gpu_mutex());
++  struct ClearDlTag {
++    ~ClearDlTag() { s_dlTag.data = nullptr; }
++  } clearDlTag;
+   u32 pos = 0;
+ 
+   while (pos < size) {
+     u8 cmd = data[pos++];
++    if (cmd == CP_CMD_NOP) {
++      // Display-list padding (up to 31 bytes per list): skip the run without a dispatch per byte.
++      while (pos + 8 <= size && unaligned_load<u64>(reinterpret_cast<const u64*>(data + pos)) == 0) {
++        pos += 8;
++      }
++      while (pos < size && data[pos] == CP_CMD_NOP) {
++        ++pos;
++      }
++      continue;
++    }
+     u8 opcode = cmd & CP_OPCODE_MASK;
+     // Log.warn("Processing opcode {:02x} at pos {} (size {})", opcode, pos - 1, size);
+ 
+@@ -541,6 +645,10 @@
+       for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+         g_gxState.arrays[i].cachedRange = {};
+       }
++      ++s_uploadCounters.invalVtx;
++      if (array_cache_mode() != 2) {
++        ++g_arrayUploadEpoch;
++      }
+       break;
+     }
+ 
+@@ -1361,7 +1469,21 @@
  }
  
  extern "C" void GXApplyBPReg(u8 reg, u32 value) {
@@ -1625,7 +1789,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
  }
  
  static bool cacheable_cp_register(u8 addr) {
-@@ -1489,7 +1510,7 @@
+@@ -1489,7 +1611,7 @@
        vf.attrs[GX_VA_TEX0].type = static_cast<GXCompType>(bp_get(value, 3, 22));
        vf.attrs[GX_VA_TEX0].frac = static_cast<u8>(bp_get(value, 5, 25));
        mark_pipeline_state_dirty();
@@ -1634,7 +1798,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
      }
      // VAT B registers (0x80-0x87)
      else if (addr >= 0x80 && addr <= 0x87) {
-@@ -1508,7 +1529,7 @@
+@@ -1508,7 +1630,7 @@
        vf.attrs[GX_VA_TEX4].type = static_cast<GXCompType>(bp_get(value, 3, 28));
        // TEX4 frac is in VAT C
        mark_pipeline_state_dirty();
@@ -1643,7 +1807,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
      }
      // VAT C registers (0x90-0x97)
      else if (addr >= 0x90 && addr <= 0x97) {
-@@ -1525,7 +1546,7 @@
+@@ -1525,7 +1647,7 @@
        vf.attrs[GX_VA_TEX7].type = static_cast<GXCompType>(bp_get(value, 3, 24));
        vf.attrs[GX_VA_TEX7].frac = static_cast<u8>(bp_get(value, 5, 27));
        mark_pipeline_state_dirty();
@@ -1652,7 +1816,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
      }
      // Array base addresses (0xA0-0xAF)
      else if (addr >= 0xA0 && addr <= 0xAF) {
-@@ -1815,6 +1836,13 @@
+@@ -1815,6 +1937,13 @@
  
  // Draw command handler - parses vertices inline and caches results
  static u32 calculate_last_vtx_size(GXVtxFmt fmt) {
@@ -1666,7 +1830,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
    u32 vtxSize = 0;
    const auto& vtxFmt = g_gxState.vtxFmts[fmt];
    for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
-@@ -1838,6 +1866,9 @@
+@@ -1838,6 +1967,9 @@
  
    g_gxState.lastVtxFmt = fmt;
    g_gxState.lastVtxSize = vtxSize;
@@ -1676,38 +1840,41 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
  
    return vtxSize;
  }
-@@ -1974,11 +2005,23 @@
-   constexpr size_t CacheSize = 256;
-   static std::array<CachedIndexTemplate, CacheSize> cache{};
-   const u32 key = (static_cast<u32>(underlying(prim)) << 16) | vtxCount;
+@@ -1961,46 +2093,42 @@
+ // Whether the most recent unmerged draw recorded an interpolation snapshot, so a draw merged into it knows there is a snapshot to extend.
+ static bool s_lastDrawRecordedInterpolation = false;
+ 
+-struct CachedIndexTemplate {
+-  bool valid = false;
+-  GXPrimitive prim = static_cast<GXPrimitive>(0);
+-  u16 vtxCount = 0;
+-  u32 indexCount = 0;
+-  IndexBuffer indices{};
++// A primitive's index template for N vertices is the prefix of its template for 65535 (prepare_idx_template
++// emits indices vertex by vertex, or quad by quad), so one prebuilt template per primitive serves every draw
++// without a per-draw cache lookup.
++struct IndexTemplate {
++  const u16* indices;
++  u32 indexCount;
+ };
+ 
+-static const CachedIndexTemplate& cached_index_template(GXPrimitive prim, u16 vtxCount) {
+-  // Topology expansion is immutable for a primitive/count pair.
+-  constexpr size_t CacheSize = 256;
+-  static std::array<CachedIndexTemplate, CacheSize> cache{};
+-  const u32 key = (static_cast<u32>(underlying(prim)) << 16) | vtxCount;
 -  auto& entry = cache[(key ^ (key >> 9)) & (CacheSize - 1)];
 -  if (entry.valid && entry.prim == prim && entry.vtxCount == vtxCount) LIKELY {
 -    return entry;
-+  constexpr size_t Ways = 4;
-+  constexpr size_t Sets = CacheSize / Ways;
-+  static std::array<u8, Sets> nextVictim{};
-+  // Primitive bits start at bit 16: the old hash discarded them at common counts.
-+  const u32 mixed = (key ^ (key >> 16)) * 0x9e3779b1u;
-+  const size_t set = (mixed ^ (mixed >> 16)) & (Sets - 1);
-+  size_t victim = set * Ways + nextVictim[set];
-+  for (size_t way = 0; way < Ways; ++way) {
-+    const size_t slot = set * Ways + way;
-+    const auto& candidate = cache[slot];
-+    if (candidate.valid && candidate.prim == prim && candidate.vtxCount == vtxCount) {
-+      return candidate;
-+    }
-+    if (!candidate.valid) victim = slot;
-   }
+-  }
 -
-+  nextVictim[set] = (victim % Ways + 1) % Ways;
-+  auto& entry = cache[victim];
-   entry.valid = true;
-   entry.prim = prim;
-   entry.vtxCount = vtxCount;
-@@ -1986,23 +2029,6 @@
-   return entry;
- }
- 
+-  entry.valid = true;
+-  entry.prim = prim;
+-  entry.vtxCount = vtxCount;
+-  entry.indexCount = prepare_idx_template(entry.indices, prim, vtxCount);
+-  return entry;
+-}
+-
 -static IndexBuffer handle_draw_idx_buf;
 -
 -static ArrayRef<u16> offset_index_template(const CachedIndexTemplate& indexTemplate,
@@ -1721,14 +1888,39 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
 -  u16* dst = handle_draw_idx_buf.data();
 -  for (size_t i = 0; i < count; ++i) {
 -    dst[i] = static_cast<u16>(src[i] + vtxStart);
--  }
++static IndexTemplate index_template(GXPrimitive prim, u16 vtxCount) {
++  static const std::array<IndexBuffer, 5> masters = [] {
++    std::array<IndexBuffer, 5> m;
++    prepare_idx_template(m[0], GX_QUADS, 0xFFFF);
++    prepare_idx_template(m[1], GX_TRIANGLES, 0xFFFF);
++    prepare_idx_template(m[2], GX_TRIANGLESTRIP, 0xFFFF);
++    prepare_idx_template(m[3], GX_TRIANGLEFAN, 0xFFFF);
++    prepare_idx_template(m[4], GX_LINES, 0);
++    return m;
++  }();
++  const u32 n = vtxCount;
++  switch (prim) {
++  case GX_QUADS:
++    return {masters[0].data(), ((n + 3u) / 4u) * 6u};
++  case GX_TRIANGLES:
++    return {masters[1].data(), n};
++  case GX_TRIANGLESTRIP:
++    return {masters[2].data(), n <= 3 ? n : 3u + (n - 3u) * 3u};
++  case GX_TRIANGLEFAN:
++    return {masters[3].data(), n <= 3 ? n : 3u + (n - 3u) * 3u};
++  case GX_LINES:
++  case GX_LINESTRIP:
++  case GX_POINTS:
++    return {masters[4].data(), 6u};
++  default:
++    UNLIKELY FATAL("unsupported primitive type {}", static_cast<u32>(prim));
++    return {masters[4].data(), 0u};
+   }
 -  return {dst, count};
--}
--
+ }
+ 
  struct CachedPipelineState {
-   gfx::PipelineRef ref = 0;
-   HashType configHash = 0;
-@@ -2015,22 +2041,55 @@
+@@ -2015,22 +2143,55 @@
    constexpr size_t CacheSize = 1024;
    struct Entry {
      bool valid = false;
@@ -1790,7 +1982,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
        .configHash = hash,
        .dstAlpha = config.dstAlpha,
        .shaderInfo = build_shader_info(config.shaderConfig),
-@@ -2058,7 +2117,8 @@
+@@ -2058,7 +2219,8 @@
  
    PipelineConfig config{};
    populate_pipeline_config(config, prim, fmt);
@@ -1800,7 +1992,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
    const CachedPipelineState& state = cached_pipeline_state(config);
    memo = Memo{
        .state = &state,
-@@ -2077,12 +2137,36 @@
+@@ -2077,12 +2239,36 @@
      return false;
    }
  
@@ -1839,7 +2031,7 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
  
    u32 vtxSize;
    if (g_gxState.lastVtxFmt == fmt) LIKELY {
-@@ -2116,6 +2200,33 @@
+@@ -2116,6 +2302,295 @@
    return true;
  }
  
@@ -1870,10 +2062,272 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
 +          g_gxState.blendFacSrc == GX_BL_DSTALPHA);
 +}
 +
++// Draw commands that follow each other in the stream (NOP padding aside) cannot change any GX state in
++// between, so once one merged into the last draw, the rest of the run with the same opcode byte (same
++// primitive and vertex format) merges too. Appending them here skips a dispatch, visibility check and
++// last-draw lookup per primitive: a 4P race merges ~29,000 primitives a frame (Eden 4p-g17b).
++// perf.cfg gx_dl_run_cache (default 1): a run of merged primitives inside a tagged display list
++// (GXCallDisplayListTagged) is a pure function of the list bytes, the draw command and the vertex
++// size, so its vertices and run-relative indices are kept and appended with two bulk copies the next
++// time the same list is decoded (every split-screen viewport, every frame). The run is cut at the
++// list's end; whatever follows merges as before. A run that would cross the 65,536-vertex limit of
++// the draw it joins takes the per-primitive path, which splits it. Found by the GX HLE's identity for
++// the list plus the run's offset, and used only while its raw bytes still equal the live ones (one
++// memcmp), so a list rewritten without a tracked write is rebuilt rather than drawn stale. The whole
++// cache is dropped past kRunCacheMaxBytes.
++static bool run_cache_enabled() noexcept {
++  static int value = INT_MIN;
++  return read_opt(value, "gx_dl_run_cache", 1) != 0;
++}
++struct RunCacheKey {
++  u64 id;
++  u32 offset;
++  u32 shape;
++  bool operator==(const RunCacheKey&) const = default;
++};
++struct RunCacheKeyHash {
++  size_t operator()(const RunCacheKey& k) const noexcept {
++    return static_cast<size_t>((k.id ^ (u64{k.offset} << 32 | k.shape)) * 0x9E3779B97F4A7C15ull);
++  }
++};
++struct CachedRun {
++  std::vector<u8> raw; // the list bytes the run was built from, NOPs and draw headers included
++  std::vector<u8> vertices;
++  std::vector<u16> indices; // relative to the run's first vertex; 8 spare slots for the NEON reads
++  u32 vtxTotal = 0;
++  u32 idxTotal = 0;
++  u32 prims = 0;
++  u32 limitVtx = 0; // largest prefix + (rounded) primitive vertex count: the per-primitive limit test
++  size_t bytes = 0;
++};
++static absl::flat_hash_map<RunCacheKey, CachedRun, RunCacheKeyHash> s_runCache;
++static size_t s_runCacheBytes = 0;
++constexpr size_t kRunCacheMaxBytes = 24u << 20;
++
++static bool append_cached_run(u8 cmd, GXPrimitive prim, u32 vtxSize, const u8* data, u32& pos, bool bigEndian,
++                              DrawData& draw, const u16* indexMaster, u32 (*indexCount)(GXPrimitive, u32)) {
++  const RunCacheKey key{s_dlTag.id, pos - s_dlTag.begin, u32{cmd} | vtxSize << 8 | u32{bigEndian} << 31};
++  auto it = s_runCache.find(key);
++  const bool valid = it != s_runCache.end() && it->second.raw.size() <= s_dlTag.end - pos &&
++                     std::memcmp(it->second.raw.data(), data + pos, it->second.raw.size()) == 0;
++  if (!valid) {
++    if (it != s_runCache.end()) {
++      s_runCacheBytes -= it->second.bytes;
++      s_runCache.erase(it);
++    }
++    CachedRun run;
++    const u32 end = s_dlTag.end;
++    u32 scan = pos;
++    for (;;) {
++      u32 next = scan;
++      while (next < end && data[next] == CP_CMD_NOP) {
++        ++next;
++      }
++      if (next + 3 > end || data[next] != cmd) {
++        break;
++      }
++      const u16 vtxCount = read_u16(data + next + 1, bigEndian);
++      const u32 primBytes = u32{vtxCount} * vtxSize;
++      if (vtxCount == 0 || next + 3 + primBytes > end) {
++        break;
++      }
++      const u32 limit = run.vtxTotal + (prim == GX_QUADS ? ((u32{vtxCount} + 3u) & ~3u) : vtxCount);
++      if (limit > 65536u) {
++        break;
++      }
++      const u32 n = indexCount(prim, vtxCount);
++      run.vertices.insert(run.vertices.end(), data + next + 3, data + next + 3 + primBytes);
++      for (u32 k = 0; k < n; ++k) {
++        run.indices.push_back(static_cast<u16>(indexMaster[k] + run.vtxTotal));
++      }
++      run.limitVtx = std::max(run.limitVtx, limit);
++      run.vtxTotal += vtxCount;
++      run.idxTotal += n;
++      ++run.prims;
++      scan = next + 3 + primBytes;
++    }
++    if (run.prims == 0) {
++      return false;
++    }
++    run.raw.assign(data + pos, data + scan);
++    run.indices.resize(run.indices.size() + 8);
++    run.bytes = run.raw.size() + run.vertices.size() + run.indices.size() * sizeof(u16) + 96;
++    if (s_runCacheBytes + run.bytes > kRunCacheMaxBytes) {
++      s_runCache.clear();
++      s_runCacheBytes = 0;
++    }
++    s_runCacheBytes += run.bytes;
++    ++s_uploadCounters.runCacheBuilds;
++    it = s_runCache.emplace(key, std::move(run)).first;
++  }
++  const CachedRun& run = it->second;
++  if (u64{draw.vtxCount} + run.limitVtx > 65536u) {
++    return false;
++  }
++  gfx::Range vertRange;
++  gfx::Range idxRange;
++  u8* vtxDst = gfx::map_merged_verts(run.vertices.size(), vertRange);
++  std::memcpy(vtxDst, run.vertices.data(), run.vertices.size());
++  u8* idxDst = gfx::map_merged_indices(run.idxTotal * sizeof(u16), idxRange);
++  const u16 base = static_cast<u16>(draw.vtxCount);
++  const u16* src = run.indices.data();
++  u32 k = 0;
++#if defined(__aarch64__)
++  const uint16x8_t vbase = vdupq_n_u16(base);
++  for (; k + 8 <= run.idxTotal; k += 8) {
++    vst1q_u16(reinterpret_cast<u16*>(idxDst + k * sizeof(u16)), vaddq_u16(vld1q_u16(src + k), vbase));
++  }
++#endif
++  for (; k < run.idxTotal; ++k) {
++    const u16 value = static_cast<u16>(src[k] + base);
++    std::memcpy(idxDst + k * sizeof(u16), &value, sizeof(value));
++  }
++  draw.vertRange.size += vertRange.size;
++  draw.idxRange.size += idxRange.size;
++  draw.vtxCount += run.vtxTotal;
++  draw.indexCount += run.idxTotal;
++  gfx::g_mergedDrawCallCount += run.prims;
++  s_uploadCounters.merged += run.prims;
++  s_uploadCounters.runMerged += run.prims;
++  s_uploadCounters.runCachePrims += run.prims;
++  pos += static_cast<u32>(run.raw.size());
++  return true;
++}
++
++static void merge_draw_run(u8 cmd, GXPrimitive prim, u32 vtxSize, const u8* data, u32& pos, u32 size,
++                           bool bigEndian, DrawData& draw) {
++  struct Prim {
++    const u8* vertices;
++    u32 indexCount;
++    u16 vtxCount;
++  };
++  constexpr u32 kBatch = 64;
++  // One primitive type per run: its template, and the count formula of index_template inline.
++  const u16* const indexMaster = index_template(prim, 0).indices;
++  const auto index_count = [prim](u32 n) noexcept -> u32 {
++    if (prim == GX_QUADS) {
++      return ((n + 3u) / 4u) * 6u;
++    }
++    if (prim == GX_TRIANGLES) {
++      return n;
++    }
++    return n <= 3 ? n : 3u + (n - 3u) * 3u; // strip, fan
++  };
++  if (s_dlTag.data == data && pos >= s_dlTag.begin && pos < s_dlTag.end && run_cache_enabled()) {
++    const auto count_of = [](GXPrimitive p, u32 n) noexcept -> u32 {
++      if (p == GX_QUADS) {
++        return ((n + 3u) / 4u) * 6u;
++      }
++      if (p == GX_TRIANGLES) {
++        return n;
++      }
++      return n <= 3 ? n : 3u + (n - 3u) * 3u;
++    };
++    if (append_cached_run(cmd, prim, vtxSize, data, pos, bigEndian, draw, indexMaster, count_of)) {
++      return;
++    }
++  }
++  std::array<Prim, kBatch> prims;
++  for (;;) {
++    // Scan up to kBatch primitives, then append them with one vertex and one index map.
++    u32 count = 0;
++    u32 scan = pos;
++    u32 vtxTotal = draw.vtxCount;
++    u32 vtxBytes = 0;
++    u32 idxTotal = 0;
++    while (count < kBatch) {
++      u32 next = scan;
++      while (next < size && data[next] == CP_CMD_NOP) {
++        ++next;
++      }
++      if (next + 3 > size || data[next] != cmd) {
++        break;
++      }
++      const u16 vtxCount = read_u16(data + next + 1, bigEndian);
++      const u32 primBytes = u32{vtxCount} * vtxSize;
++      // Empty and chunk-truncated draws keep the generic path (invisible-draw and overrun handling).
++      if (vtxCount == 0 || next + 3 + primBytes > size) {
++        break;
++      }
++      if (uint64_t{vtxTotal} + (prim == GX_QUADS ? ((u32{vtxCount} + 3u) & ~3u) : vtxCount) > 65536u) {
++        break;
++      }
++      const u32 indexCount = index_count(vtxCount);
++      prims[count++] = {data + next + 3, indexCount, vtxCount};
++      vtxTotal += vtxCount;
++      vtxBytes += primBytes;
++      idxTotal += indexCount;
++      scan = next + 3 + primBytes;
++    }
++    if (count == 0) {
++      return;
++    }
++    gfx::Range vertRange;
++    gfx::Range idxRange;
++    u8* vtxDst = gfx::map_merged_verts(vtxBytes, vertRange);
++    u8* __restrict idxDst = gfx::map_merged_indices(idxTotal * sizeof(u16), idxRange);
++    u32 base = draw.vtxCount;
++    u32 idxLeft = idxTotal;
++    u32 vtxLeft = vtxBytes;
++    const u8* const dataEnd = data + size;
++    for (u32 p = 0; p < count; ++p) {
++      const Prim& prm = prims[p];
++      const u32 primBytes = u32{prm.vtxCount} * vtxSize;
++      vtxLeft -= primBytes;
++      // Small vertex runs as whole 16-byte chunks, like the indices below: the overrun lands in the
++      // next primitives' bytes of this batch, rewritten in order, and reads stay inside the FIFO chunk.
++      if (vtxLeft >= 16 && primBytes <= 256 && dataEnd - prm.vertices >= 272) {
++        for (u32 b = 0; b < primBytes; b += 16) {
++          std::memcpy(vtxDst + b, prm.vertices + b, 16);
++        }
++      } else {
++        std::memcpy(vtxDst, prm.vertices, primBytes);
++      }
++      vtxDst += primBytes;
++      const u16* __restrict src = indexMaster;
++      const u32 n = prm.indexCount;
++      idxLeft -= n;
++#if defined(__aarch64__)
++      // Most merged primitives have 3-6 indices, too few for the vectorized loop below, so whole
++      // 8-index chunks are written: up to 7 slots past this primitive's end, which the later
++      // primitives of this batch overwrite in order. Needs 8 slots of this batch left after it
++      // (never past the mapped range) and a template long enough to read 7 past n.
++      if (idxLeft >= 8 && n <= 4096) {
++        const uint16x8_t vbase = vdupq_n_u16(static_cast<u16>(base));
++        for (u32 k = 0; k < n; k += 8) {
++          vst1q_u16(reinterpret_cast<u16*>(idxDst + k * sizeof(u16)), vaddq_u16(vld1q_u16(src + k), vbase));
++        }
++      } else
++#endif
++      {
++        // Same vectorized offset copy as gfx::push_offset_indices (write-combined staging).
++#pragma clang loop vectorize(enable) interleave(enable)
++        for (u32 k = 0; k < n; ++k) {
++          const u16 value = static_cast<u16>(src[k] + base);
++          std::memcpy(idxDst + k * sizeof(u16), &value, sizeof(value));
++        }
++      }
++      idxDst += n * sizeof(u16);
++      base += prm.vtxCount;
++    }
++    draw.vertRange.size += vertRange.size;
++    draw.idxRange.size += idxRange.size;
++    draw.vtxCount = vtxTotal;
++    draw.indexCount += idxTotal;
++    gfx::g_mergedDrawCallCount += count;
++    s_uploadCounters.merged += count;
++    s_uploadCounters.runMerged += count;
++    pos = scan;
++    if (count < kBatch) {
++      return;
++    }
++  }
++}
++
  static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndian) {
    ZoneScoped;
    GXVtxFmt fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
-@@ -2141,6 +2252,12 @@
+@@ -2141,6 +2616,12 @@
    }
  
  
@@ -1886,24 +2340,38 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
    // Push raw vertex data to buffer
    const uint8_t* vertices = data + pos;
    gfx::Range vertRange = gfx::push_verts(vertices, totalVtxBytes);
-@@ -2151,11 +2268,13 @@
+@@ -2151,11 +2632,13 @@
      auto* lastDraw = gfx::get_last_draw_command<DrawData>();
      // Only if the previous draw call was a single instance draw (no lines/points handling)
      if (lastDraw != nullptr && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS &&
 -        lastDraw->instanceCount == 1) LIKELY {
+-      const auto& indexTemplate = cached_index_template(prim, vtxCount);
+-      const auto indices = offset_index_template(indexTemplate, lastDraw->vtxCount);
 +        lastDraw->instanceCount == 1 &&
 +        uint64_t{lastDraw->vtxCount} + (prim == GX_QUADS ? ((u32{vtxCount} + 3u) & ~3u) : vtxCount) <=
 +            65536u) LIKELY {
-       const auto& indexTemplate = cached_index_template(prim, vtxCount);
--      const auto indices = offset_index_template(indexTemplate, lastDraw->vtxCount);
++      const auto indexTemplate = index_template(prim, vtxCount);
        const u32 numIndices = indexTemplate.indexCount;
 -      const gfx::Range idxRange = gfx::push_indices(indices);
-+      const gfx::Range idxRange = gfx::push_offset_indices(
-+          {indexTemplate.indices.data(), indexTemplate.indices.size()}, lastDraw->vtxCount);
++      const gfx::Range idxRange =
++          gfx::push_offset_indices({indexTemplate.indices, numIndices}, lastDraw->vtxCount);
        CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
              "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,
              vertRange.offset);
-@@ -2191,12 +2310,45 @@
+@@ -2167,9 +2650,12 @@
+       lastDraw->vtxCount += vtxCount;
+       lastDraw->indexCount += numIndices;
+       ++gfx::g_mergedDrawCallCount;
++      ++s_uploadCounters.merged;
+       // This primitive now renders through the draw we merged into, so its palette slots belong to that draw's interpolation snapshot as well.
+       if (s_lastDrawRecordedInterpolation) UNLIKELY {
+         extend_interpolation_draw(pn_mtx_mask(vertices, vtxCount, vtxSize));
++      } else if (merge_run_enabled()) {
++        merge_draw_run(cmd, prim, vtxSize, data, pos, size, bigEndian, *lastDraw);
+       }
+       return true;
+     }
+@@ -2191,17 +2677,49 @@
                                   HashType matrixTopologySignature,
                                   HashType geometrySignature, bool interpolationIdentityActive) {
    ZoneScoped;
@@ -1947,10 +2415,32 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
 +    }
 +  }
    // Callers hold the renderer GPU mutex for the whole drain (process() and submit_raw_draw); taking it again per draw only cost a recursive re-entry.
-   const auto& indexTemplate = cached_index_template(prim, vtxCount);
+-  const auto& indexTemplate = cached_index_template(prim, vtxCount);
++  const auto indexTemplate = index_template(prim, vtxCount);
    const u32 numIndices = indexTemplate.indexCount;
-@@ -2223,6 +2375,17 @@
+-  const gfx::Range idxRange = gfx::push_indices(ArrayRef<u16>{
+-      indexTemplate.indices.data(), indexTemplate.indices.size()});
++  const gfx::Range idxRange = gfx::push_indices(ArrayRef<u16>{indexTemplate.indices, numIndices});
+ 
+   // Build pipeline, bind groups, and push draw command
+   BindGroupRanges ranges{};
+@@ -2213,7 +2731,7 @@
+     if (array.cachedRange.size > 0) {
+       ranges.vaRanges[i - GX_VA_POS] = array.cachedRange;
+     } else {
+-      const auto range = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
++      const auto range = upload_array(array);
+       ranges.vaRanges[i - GX_VA_POS] = range;
+       array.cachedRange = range;
+     }
+@@ -2221,8 +2739,23 @@
+ 
+   const auto& pipelineState = resolve_pipeline_state(prim, fmt);
    const auto& info = pipelineState.shaderInfo;
++  ++s_uploadCounters.unmerged;
++  s_uploadCounters.uniformBytes += info.uniformSize;
++  s_uploadCounters.uniformPtBytes += info.usesPTTexMtx.count() * sizeof(Mat3x4<float>);
++  s_uploadCounters.uniformLightBytes += info.lightingEnabled ? 16 + sizeof(Light) * GX::MaxLights : 0;
  
    resolve_sampled_textures(info);
 +  if (::aurora::gx::aurora_diag_trace.load(std::memory_order_relaxed) > 0 && g_gxState.zTextureOp != GX_ZT_DISABLE) UNLIKELY {
@@ -1967,6 +2457,43 @@ diff --git a/aurora-main/lib/gx/command_processor.cpp b/aurora-main/lib/gx/comma
  
    const auto bindGroups = build_bind_groups(info);
  
+@@ -2423,6 +2956,16 @@
+   } else if (subCmd == GX_LOAD_AURORA_DEBUG_MARKER_INSERT) {
+     auto label = read_string(data, pos, size, bigEndian);
+     gfx::insert_debug_marker(std::move(label));
++  } else if (subCmd == GX_LOAD_AURORA_DL_TAG) {
++    CHECK(pos + 12 <= size, "GX_LOAD_AURORA_DL_TAG read overrun");
++    const u64 id = read_u64(data + pos, bigEndian);
++    const u32 bytes = read_u32(data + pos + 8, bigEndian);
++    pos += 12;
++    // Only when the whole list follows in this buffer; otherwise nothing is tagged.
++    s_dlTag = {};
++    if (bytes <= size - pos) {
++      s_dlTag = {data, id, pos, pos + bytes};
++    }
+   }
+ 
+   else {
+@@ -2437,3 +2980,19 @@
+ }
+ 
+ } // namespace aurora::gx::fifo
++
++namespace aurora::gx {
++u32 g_arrayUploadEpoch = 1;
++} // namespace aurora::gx
++
++// unmerged draws, merged draws, GXInvalidateVtxCache, array uploads, their bytes, array cache hits, bytes saved,
++// merged draws appended by merge_draw_run, uniform bytes (all, post-transform matrices, lights), texture digests
++// (calls, bytes, unchanged)
++extern "C" void aurora_switch_gx_upload_counters(uint64_t* out) {
++  const auto& c = aurora::gx::fifo::s_uploadCounters;
++  const uint64_t values[] = {c.unmerged, c.merged, c.invalVtx, c.arrayPushes, c.arrayBytes, c.arrayHits, c.arrayHitBytes,
++                             c.runMerged, c.uniformBytes, c.uniformPtBytes, c.uniformLightBytes,
++                             aurora::gx::g_digestCalls, aurora::gx::g_digestBytes, aurora::gx::g_digestSame,
++                             aurora::gfx::g_bindGroupCreates, c.runCachePrims, c.runCacheBuilds};
++  std::copy(std::begin(values), std::end(values), out);
++}
 diff --git a/aurora-main/lib/gx/fifo.cpp b/aurora-main/lib/gx/fifo.cpp
 --- a/aurora-main/lib/gx/fifo.cpp
 +++ b/aurora-main/lib/gx/fifo.cpp
@@ -2171,7 +2698,7 @@ diff --git a/aurora-main/lib/gx/fifo.hpp b/aurora-main/lib/gx/fifo.hpp
 diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 --- a/aurora-main/lib/gx/gx.cpp
 +++ b/aurora-main/lib/gx/gx.cpp
-@@ -1,2149 +1,2371 @@
+@@ -1,2149 +1,2375 @@
 -#include "gx.hpp"
 -
 -#include "pipeline.hpp"
@@ -4354,6 +4881,7 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +static aurora::Module Log("aurora::gx");
 +
 +namespace aurora::gx {
++u64 g_digestCalls = 0, g_digestBytes = 0, g_digestSame = 0;
 +using webgpu::g_device;
 +using webgpu::g_graphicsConfig;
 +
@@ -4672,6 +5200,8 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +  if (data == nullptr || size == 0) {
 +    return 0;
 +  }
++  ++g_digestCalls;
++  g_digestBytes += size;
 +  return static_cast<u64>(xxh3_hash_s(data, size));
 +}
 +
@@ -4719,6 +5249,7 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 +    return false;
 +  }
 +  const u64 digest = digest_source_bytes(key.data, dataSize);
++  g_digestSame += entry.hasDigest && digest == entry.digest;
 +  if (!entry.hasDigest || digest != entry.digest) {
 +    if (computed != nullptr) {
 +      const u8 streak = static_cast<u8>(std::min<u32>(entry.changeStreak + 1u, 255u));
@@ -6695,7 +7226,19 @@ diff --git a/aurora-main/lib/gx/gx.cpp b/aurora-main/lib/gx/gx.cpp
 diff --git a/aurora-main/lib/gx/gx.hpp b/aurora-main/lib/gx/gx.hpp
 --- a/aurora-main/lib/gx/gx.hpp
 +++ b/aurora-main/lib/gx/gx.hpp
-@@ -343,7 +343,7 @@
+@@ -289,6 +289,11 @@
+   return lhs.data == rhs.data && lhs.size == rhs.size && lhs.stride == rhs.stride && lhs.le == rhs.le;
+ }
+ inline bool operator!=(const AttrArray& lhs, const AttrArray& rhs) { return !(lhs == rhs); }
++// Bumped wherever every AttrArray::cachedRange is dropped (frame end, GXInvalidateVtxCache): the
++// multi-entry array upload cache in command_processor.cpp keys its entries by it.
++extern u32 g_arrayUploadEpoch;
++// perf_diag "dig" stats: texture source digests (calls, bytes, ones that matched the stored digest).
++extern u64 g_digestCalls, g_digestBytes, g_digestSame;
+ 
+ // Stamps GXState::pipelineStateGeneration, both when a GXState is constructed and on every pipeline-state write.
+ inline u32 next_gx_state_epoch() noexcept {
+@@ -343,7 +348,7 @@
    std::array<Light, GX::MaxLights> lights;
    // Light direction sanitization/normalization is independent of the draw.
    std::array<Light, GX::MaxLights> preparedLights;
@@ -6704,7 +7247,7 @@ diff --git a/aurora-main/lib/gx/gx.hpp b/aurora-main/lib/gx/gx.hpp
    std::array<TevStage, MaxTevStages> tevStages;
    std::array<gfx::TextureBind, MaxTextures> textures;
    std::array<GXTexObj_, MaxTextures> loadedTextures;
-@@ -359,6 +359,8 @@
+@@ -359,6 +364,8 @@
    std::array<Mat3x4<float>, MaxPTTexMtx> ptTexMtxs;
    std::array<TcgConfig, MaxTexCoord> tcgs;
    std::array<TexCoordScale, MaxTexCoord> texCoordScales;
@@ -6713,7 +7256,7 @@ diff --git a/aurora-main/lib/gx/gx.hpp b/aurora-main/lib/gx/gx.hpp
    u16 lastVtxSize = 0;
    GXVtxFmt lastVtxFmt = GX_MAX_VTXFMT;
    std::array<GXAttrType, MaxVtxAttr> vtxDesc;
-@@ -453,7 +455,14 @@
+@@ -453,7 +460,14 @@
    // For state that another register bank writes behind the XF cache's back.
    void invalidateXfReg(u32 reg) { xfRegCacheValid[reg >> 6] &= ~(u64{1} << (reg & 63)); }
  
@@ -6729,7 +7272,7 @@ diff --git a/aurora-main/lib/gx/gx.hpp b/aurora-main/lib/gx/gx.hpp
  };
  extern GXState g_gxState;
  struct ShaderInfo;
-@@ -485,7 +494,14 @@
+@@ -485,7 +499,14 @@
  void resolve_sampled_textures(const ShaderInfo& info) noexcept;
  
  inline float clear_depth_value() {
@@ -7587,7 +8130,7 @@ diff --git a/aurora-main/lib/gx/pipeline.hpp b/aurora-main/lib/gx/pipeline.hpp
 diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 --- a/aurora-main/lib/gx/shader.cpp
 +++ b/aurora-main/lib/gx/shader.cpp
-@@ -1,2064 +1,2232 @@
+@@ -1,2064 +1,2275 @@
 -#include "../gfx/common.hpp"
 -
 -#include "../internal.hpp"
@@ -9666,6 +10209,7 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +#include <dolphin/gx/GXEnum.h>
 +
 +#include <array>
++#include <bit>
 +#include <mutex>
 +#include <string_view>
 +#include <utility>
@@ -10810,12 +11354,36 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +    tevFastAllowed = tevFastAllowed && regular(s.colorOp.op) && regular(s.alphaOp.op);
 +  }
 +  const bool tevFastAlphaAllowed = tevFastAllowed && !static_cast<bool>(config.alphaCompare);
++  // KartPad: shader_info also uploads every loaded register 8-bit wrapped (tevprev_w, tevreg{n}_w), as TEV's
++  // A/B/C inputs read it. An input reading a register that still holds its uniform value takes that copy
++  // instead of wrapping per pixel (BRLYT panes lerp C0..C1 by a texture: ~40 instructions a pixel).
++  std::array<bool, 4> regRgbWritten{}, regAlphaWritten{};
++  const auto prewrap = [&](std::string& expr, bool& normalized, int reg, bool alpha) {
++    if (normalized || (alpha ? regAlphaWritten : regRgbWritten)[reg]) {
++      return;
++    }
++    const std::string from = fmt::format("{}.", regName[reg]);
++    if (const auto at = expr.find(from); at != std::string::npos) {
++      expr.replace(at, from.size(), reg == 0 ? "ubuf.tevprev_w."s : fmt::format("ubuf.tevreg{}_w.", reg - 1));
++      normalized = true;
++    }
++  };
++  const auto prewrapColor = [&](std::string& expr, bool& normalized, GXTevColorArg arg) {
++    if (arg <= GX_CC_A2) {  // CPREV, APREV, C0, A0, C1, A1, C2, A2: register arg / 2, alpha if odd
++      prewrap(expr, normalized, arg / 2, arg % 2 != 0);
++    }
++  };
++  const auto prewrapAlpha = [&](std::string& expr, bool& normalized, GXTevAlphaArg arg) {
++    if (arg <= GX_CA_A2) {  // APREV, A0, A1, A2
++      prewrap(expr, normalized, arg, true);
++    }
++  };
 +  for (u32 idx = 0; idx < config.tevStageCount; ++idx) {
 +    const auto& stage = config.tevStages[idx];
-+    const TevInputs colorNorm{colorArgNormalized(stage.colorPass.a), colorArgNormalized(stage.colorPass.b),
-+                              colorArgNormalized(stage.colorPass.c)};
-+    const TevInputs alphaNorm{alphaArgNormalized(stage.alphaPass.a), alphaArgNormalized(stage.alphaPass.b),
-+                              alphaArgNormalized(stage.alphaPass.c)};
++    TevInputs colorNorm{colorArgNormalized(stage.colorPass.a), colorArgNormalized(stage.colorPass.b),
++                        colorArgNormalized(stage.colorPass.c)};
++    TevInputs alphaNorm{alphaArgNormalized(stage.alphaPass.a), alphaArgNormalized(stage.alphaPass.b),
++                        alphaArgNormalized(stage.alphaPass.c)};
 +    const bool colorClamp = tev_clamps(stage.colorOp.clamp, stage.colorOp.op, stage.colorOp.bias,
 +                                       stage.colorOp.scale, stage.colorPass.d == GX_CC_ZERO);
 +    const bool alphaClamp = tev_clamps(stage.alphaOp.clamp, stage.alphaOp.op, stage.alphaOp.bias,
@@ -10824,6 +11392,16 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +    const bool alphaFast = tevFastAlphaAllowed && tev_fast_stage(stage.alphaOp.op, alphaClamp);
 +    std::string colorA = color_arg_reg(stage.colorPass.a, idx, config, stage);
 +    std::string colorB = color_arg_reg(stage.colorPass.b, idx, config, stage);
++    std::string colorC = color_arg_reg(stage.colorPass.c, idx, config, stage);
++    prewrapColor(colorA, colorNorm.a, stage.colorPass.a);
++    prewrapColor(colorB, colorNorm.b, stage.colorPass.b);
++    prewrapColor(colorC, colorNorm.c, stage.colorPass.c);
++    std::string alphaA = alpha_arg_reg(stage.alphaPass.a, idx, config, stage);
++    std::string alphaB = alpha_arg_reg(stage.alphaPass.b, idx, config, stage);
++    std::string alphaC = alpha_arg_reg(stage.alphaPass.c, idx, config, stage);
++    prewrapAlpha(alphaA, alphaNorm.a, stage.alphaPass.a);
++    prewrapAlpha(alphaB, alphaNorm.b, stage.alphaPass.b);
++    prewrapAlpha(alphaC, alphaNorm.c, stage.alphaPass.c);
 +    fragmentFn += fmt::format("\n    // TEV stage {}", idx);
 +    if (alpha_compare_uses_color_inputs(stage.alphaOp.op)) {
 +      const std::string colorAName = fmt::format("tev_stage{}_color_a", idx);
@@ -10836,24 +11414,23 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +    {
 +      std::string_view outReg = regName[stage.colorOp.outReg];
 +      std::string op = tev_color_op(
-+          stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, colorClamp, colorA, colorB,
-+          color_arg_reg(stage.colorPass.c, idx, config, stage), color_arg_reg(stage.colorPass.d, idx, config, stage),
-+          colorNorm, colorFast);
++          stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, colorClamp, colorA, colorB, colorC,
++          color_arg_reg(stage.colorPass.d, idx, config, stage), colorNorm, colorFast);
 +      fragmentFn += fmt::format("\n    {0} = vec4f({1}, {0}.a);", outReg, op);
 +    }
 +    {
 +      std::string_view outReg = regName[stage.alphaOp.outReg];
 +      std::string op = tev_alpha_op(
-+          stage.alphaOp.op, stage.alphaOp.bias, stage.alphaOp.scale, alphaClamp,
-+          alpha_arg_reg(stage.alphaPass.a, idx, config, stage), alpha_arg_reg(stage.alphaPass.b, idx, config, stage),
-+          alpha_arg_reg(stage.alphaPass.c, idx, config, stage), alpha_arg_reg(stage.alphaPass.d, idx, config, stage),
-+          colorA, colorB, alphaNorm, colorNorm, alphaFast);
++          stage.alphaOp.op, stage.alphaOp.bias, stage.alphaOp.scale, alphaClamp, alphaA, alphaB, alphaC,
++          alpha_arg_reg(stage.alphaPass.d, idx, config, stage), colorA, colorB, alphaNorm, colorNorm, alphaFast);
 +      fragmentFn += fmt::format("\n    {0}.a = {1};", outReg, op);
 +    }
 +    // Both ops read their inputs as they were before this stage (the color op writes only .rgb, the alpha
 +    // op only .a), so the flags change after both.
 +    regRgbNormalized[stage.colorOp.outReg] = colorClamp;
 +    regAlphaNormalized[stage.alphaOp.outReg] = alphaClamp;
++    regRgbWritten[stage.colorOp.outReg] = true;
++    regAlphaWritten[stage.alphaOp.outReg] = true;
 +  }
 +  {
 +    // The copy into prev below (a last stage writing another register).
@@ -10886,6 +11463,12 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +      fragmentFnPre += fmt::format("\n    var tevreg{0} = ubuf.tevreg{0};", i - 1);
 +    } else if (writesTevRegs.test(i)) {
 +      fragmentFnPre += fmt::format("\n    var tevreg{0}: vec4f;", i - 1);
++    }
++  }
++  // The wrapped copies (prewrap above), in shader_info's upload order.
++  for (int i = 0; i < loadsTevRegs.size(); ++i) {
++    if (loadsTevRegs.test(i)) {
++      uniBufAttrs += i == 0 ? "\n    tevprev_w: vec4f,"s : fmt::format("\n    tevreg{}_w: vec4f,", i - 1);
 +    }
 +  }
 +
@@ -11023,8 +11606,11 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +      vtxXfrAttrs += fmt::format("\n    var tc{0}_proj = tc{0}_tmp;", i);
 +    } else {
 +      u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
++      // Compacted: the uniform holds only the used matrices, in index order (shader_info.cpp).
++      const u32 postMtxSlot =
++          std::popcount(static_cast<u32>(info.usesPTTexMtx.to_ulong()) & ((1u << postMtxIdx) - 1u));
 +      vtxXfrAttrs +=
-+          fmt::format("\n    var tc{0}_proj = vec4f(tc{0}_tmp.xyz, 1.0) * ubuf.postmtx[{1}];", i, postMtxIdx);
++          fmt::format("\n    var tc{0}_proj = vec4f(tc{0}_tmp.xyz, 1.0) * ubuf.postmtx[{1}];", i, postMtxSlot);
 +    }
 +    if (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4) {
 +      vtxXfrAttrs += fmt::format(
@@ -11102,7 +11688,7 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +        "\n    // Indirect stage {0}"
 +        "\n    let ind{0}_sample_fixed = {5} >> vec2u({3}u, {4}u);"
 +        "\n    let t_IndTexCoord{0} = tev_byte_vec3f(textureSampleBias(tex{2}, tex{2}_samp, "
-+        "vec2f(ind{0}_sample_fixed) / (ubuf.tex{2}_size_bias.xy * 128.0), ubuf.tex{2}_size_bias.z).abg);",
++        "vec2f(ind{0}_sample_fixed) * ubuf.tex{2}_size_bias.xy, ubuf.tex{2}_size_bias.z).abg);",
 +        i, effectiveIndTexCoord, underlying(indStage.texMapId), ind_scale_shift(indStage.scaleS),
 +        ind_scale_shift(indStage.scaleT), indFixedUv);
 +  }
@@ -11252,7 +11838,7 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +        if (willSampleTexture) {
 +          u32 texMapId = static_cast<u32>(textureDependency.texMapId);
 +          fragmentFnPre += fmt::format(
-+              "\n    var ind{0}_uv = vec2f(t_TexCoord) / (ubuf.tex{1}_size_bias.xy * 128.0);", i, texMapId);
++              "\n    var ind{0}_uv = vec2f(t_TexCoord) * ubuf.tex{1}_size_bias.xy;", i, texMapId);
 +          uvIn = fmt::format("ind{0}_uv", i);
 +        }
 +      }
@@ -11263,7 +11849,7 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +    if (uvIn.empty()) {
 +      // No indirect texturing
 +      const auto fixedUv = fixed_texcoord_name(static_cast<u32>(textureDependency.texCoordId));
-+      uvIn = fmt::format("vec2f(tev_s24_fixed_vec2i({0})) / (ubuf.tex{1}_size_bias.xy * 128.0)", fixedUv,
++      uvIn = fmt::format("vec2f(tev_s24_fixed_vec2i({0})) * ubuf.tex{1}_size_bias.xy", fixedUv,
 +                         textureDependency.texMapId);
 +    }
 +    fragmentFnPre +=
@@ -11318,7 +11904,7 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 +  }
 +
 +  if (info.usesPTTexMtx.any())
-+    uniBufAttrs += fmt::format("\n    postmtx: array<mat3x4f, {}>,", MaxPTTexMtx);
++    uniBufAttrs += fmt::format("\n    postmtx: array<mat3x4f, {}>,", info.usesPTTexMtx.count());
 +  if (info.usesFog) {
 +    uniformPre +=
 +        "\n"
@@ -11887,7 +12473,15 @@ diff --git a/aurora-main/lib/gx/shader.cpp b/aurora-main/lib/gx/shader.cpp
 diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info.cpp
 --- a/aurora-main/lib/gx/shader_info.cpp
 +++ b/aurora-main/lib/gx/shader_info.cpp
-@@ -45,6 +45,19 @@
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <atomic>
+ #include <bitset>
+ #include <chrono>
+@@ -45,6 +46,19 @@
  }
  
  Fog fog_uniform() {
@@ -11907,7 +12501,7 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
    const auto& state = g_gxState.fog;
    Fog fog{
        .color = state.color,
-@@ -77,6 +90,11 @@
+@@ -77,6 +91,11 @@
    for (size_t i = 0; i < fog.rangeK.size(); ++i) {
      fog.rangeK[i] = {rangeK[i * 4 + 0], rangeK[i * 4 + 1], rangeK[i * 4 + 2], rangeK[i * 4 + 3]};
    }
@@ -11919,7 +12513,7 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
    return fog;
  }
  
-@@ -117,13 +135,29 @@
+@@ -117,15 +136,32 @@
  }
  
  namespace {
@@ -11949,9 +12543,35 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
 -                          g_gxState.renderViewport.height / std::max(g_gxState.logicalViewport.height, 1.f)))
 +          ? viewport_lod_bias()
            : 0.f;
-   return {width, height, tex.texObj.lod_bias() + vpBias, 0.0f};
+-  return {width, height, tex.texObj.lod_bias() + vpBias, 0.0f};
++  // xy = 1 / (size * 128): shaders scale the s24 fixed (x128) texcoord by a multiply, not a divide.
++  return {1.0f / (width * 128.0f), 1.0f / (height * 128.0f), tex.texObj.lod_bias() + vpBias, 0.0f};
  }
-@@ -543,19 +577,26 @@
+ 
+ Vec4<float> texcoord_scale(const TexCoordScale& scale) {
+@@ -372,7 +408,8 @@
+   }
+ 
+   const auto loadsTevRegs = info.loadsTevRegRgb | info.loadsTevRegAlpha;
+-  info.uniformSize += loadsTevRegs.count() * sizeof(Vec4<float>);
++  // KartPad: each loaded register twice, as is and 8-bit wrapped (shader.cpp prewrap).
++  info.uniformSize += loadsTevRegs.count() * 2 * sizeof(Vec4<float>);
+   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
+     if (info.sampledColorChannels.test(i)) {
+       const auto& cc = config.colorChannels[i];
+@@ -415,8 +452,9 @@
+       info.usesPTTexMtx.set(postMtxIdx);
+     }
+   }
+-  if (info.usesPTTexMtx.any())
+-    info.uniformSize += sizeof(Mat3x4<float>) * MaxPTTexMtx;
++  // KartPad: only the post-transform matrices the shader reads, in index order (shader.cpp compacts the
++  // indices the same way); uploading all 20 was 960 B in 60% of 4P draws that read ~1.4 of them.
++  info.uniformSize += sizeof(Mat3x4<float>) * info.usesPTTexMtx.count();
+ 
+   // Resolve the matrix slots this shader can read.
+   {
+@@ -543,19 +581,26 @@
  }
  
  namespace {
@@ -11985,7 +12605,7 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
    }
    return proj;
  }
-@@ -566,7 +607,7 @@
+@@ -566,7 +611,7 @@
                              uint16_t usedPnMtxMask) noexcept {
    ZoneScoped;
  
@@ -11994,7 +12614,7 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
  
    const auto& layout = info.matrixLayout;
    // `postex_mtx[current_pnmtx]` indexes raw matrix memory, so a current-matrix index of 10 or more selects a texture matrix; the normal array only covers the position rows and clamps.
-@@ -575,6 +616,7 @@
+@@ -575,6 +620,7 @@
  
    // The mapped uniform range lives in write-combine memory, which wants long sequential stores.
    alignas(16) std::array<uint8_t, kStagedUniformBytes> staged;
@@ -12002,7 +12622,7 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
    size_t stagedSize = 0;
    const auto stage = [&](const void* data, size_t size) noexcept {
      std::memcpy(staged.data() + stagedSize, data, size);
-@@ -627,7 +669,7 @@
+@@ -627,7 +673,7 @@
                                                                               : layout.nrmSlots[i];
      stage(&g_gxState.pnMtx[slot].nrm, sizeof(Mat3x4<float>));
    }
@@ -12011,7 +12631,21 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
  
    const auto loadsTevRegs = info.loadsTevRegRgb | info.loadsTevRegAlpha;
    for (int i = 0; i < loadsTevRegs.size(); ++i) {
-@@ -638,11 +680,13 @@
+@@ -635,14 +681,27 @@
+       buf.append(g_gxState.colorRegs[i]);
+     }
+   }
++  // KartPad: then wrapped to 8 bits as TEV's A/B/C inputs read them (tev_overflow in shader.cpp).
++  const auto wrap = [](float v) {
++    const float byteSpace = v * 255.f;
++    return (byteSpace - std::floor(byteSpace / 256.f) * 256.f) / 255.f;
++  };
++  for (int i = 0; i < loadsTevRegs.size(); ++i) {
++    if (loadsTevRegs.test(i)) {
++      const auto& r = g_gxState.colorRegs[i];
++      buf.append(Vec4<float>{wrap(r.x()), wrap(r.y()), wrap(r.z()), wrap(r.w())});
++    }
++  }
    if (info.lightingEnabled) {
      // Sanitizing and normalizing light directions is substantially more expensive than copying the uniform data, while lights normally remain unchanged across many draws.
      static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
@@ -12028,7 +12662,20 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
      }
      buf.append(g_gxState.preparedLights);
      // Light state for all channels
-@@ -687,10 +731,24 @@
+@@ -676,10 +735,8 @@
+       buf.append(g_gxState.kcolors[i]);
+     }
+   }
+-  if (info.usesPTTexMtx.any()) {
+-    for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
+-      buf.append(g_gxState.ptTexMtxs[i]);
+-    }
++  for (u32 bits = static_cast<u32>(info.usesPTTexMtx.to_ulong()); bits != 0; bits &= bits - 1) {
++    buf.append(g_gxState.ptTexMtxs[std::countr_zero(bits)]);
+   }
+   if (info.usesFog) {
+     buf.append(fog_uniform());
+@@ -687,10 +744,24 @@
    if (info.usedIndTexMtxs.any()) {
      for (int i = 0; i < MaxIndTexMtxs; ++i) {
        const auto& mtx = g_gxState.indTexMtxs[i];
@@ -12057,7 +12704,7 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
      }
    }
    for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
-@@ -707,6 +765,9 @@
+@@ -707,6 +778,9 @@
      buf.append(texture_size_bias(tex));
    }
  
@@ -12067,6 +12714,22 @@ diff --git a/aurora-main/lib/gx/shader_info.cpp b/aurora-main/lib/gx/shader_info
    if (!perspective || frame_interpolation_fps() == 0) {
      g_gxState.stateDirty = false;
      return {
+diff --git a/aurora-main/include/dolphin/gx/GXAurora.h b/aurora-main/include/dolphin/gx/GXAurora.h
+--- a/aurora-main/include/dolphin/gx/GXAurora.h
++++ b/aurora-main/include/dolphin/gx/GXAurora.h
+@@ -63,6 +63,12 @@
+ 
+ #define GX_LOAD_AURORA_INVALIDATE_TEX_ALL 0x0035
+ 
++/**
++ * KartPad: names the display list whose bytes follow immediately (GXCallDisplayListTagged).
++ * Followed by a u64 content identity and the u32 byte count of the list.
++ */
++#define GX_LOAD_AURORA_DL_TAG 0x0040
++
+ 
+ /*
+  * Debug marker stuff
 diff --git a/aurora-main/cmake/aurora_gx.cmake b/aurora-main/cmake/aurora_gx.cmake
 --- a/aurora-main/cmake/aurora_gx.cmake
 +++ b/aurora-main/cmake/aurora_gx.cmake

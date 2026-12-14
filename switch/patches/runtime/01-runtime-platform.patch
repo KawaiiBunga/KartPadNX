@@ -397,7 +397,7 @@ diff --git a/runtime/src/dynamic_aspect.cpp b/runtime/src/dynamic_aspect.cpp
 diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 --- a/runtime/src/hle/vi.cpp
 +++ b/runtime/src/hle/vi.cpp
-@@ -1,962 +1,1057 @@
+@@ -1,962 +1,1075 @@
 -#include "hle_stubs.h"
 -#include "memory.h"
 -#include "abi_bridge.h"
@@ -1371,6 +1371,7 @@ diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 +#include "perf_diag.h"
 +#include "runtime_log.h"
 +#include "runtime_config.h"
++#include "runtime_product.h"
 +
 +#include "gx_hle_thread.h"
 +
@@ -1407,6 +1408,7 @@ diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 +// Forward declaration for OSSleepThread - used by VIWaitForRetrace HLE
 +extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* cpu);
 +extern "C" int g_gxFrameCount;
++extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
 +extern "C" int32_t OS__DisableInterrupts_801a65ac();
 +extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
 +
@@ -2350,6 +2352,22 @@ diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 +    ViSetR3(ctx, line);
 +}
 +PPC_NATIVE_OVERRIDE_VOID(801BAC48, VIGetCurrentLine_HLE_801bac48, (CpuContext* ctx), (ctx));
++
++// MKW System::setMultiFrame (RMCP01 0x8051AF84, r4 = flag). 3-4 player split screen passes 1: it stores
++// System(0x802A4080)+0x69 (two scene calcs per drawn frame; race/UI code reads it, some objects cache it
++// at creation to double their per-frame steps) and sets the display divisor to 2 (30 fps). perf.cfg
++// mp_60fps 1 stores 0 instead, so 3-4 player races run like 1-2 player ones: one calc per 60 Hz frame,
++// twice the drawing (the PAL "60FPS in Multiplayer" Gecko code, without its one-frame late window).
++static void SetMultiFrame_HLE_8051af84(CpuContext* ctx) {
++    // Default on for Retro Rewind only: its race logic catches up to real time below 60 fps (Eden 4P:
++    // ~25 drawn fps, 45-62 race ticks/s), while vanilla would run in slow motion there.
++    static const bool mp60 = kartpad_opt && kartpad_opt("mp_60fps", RuntimeProduct::IsRetroRewind() ? 1 : 0) != 0;
++    const uint8_t flag = mp60 ? 0 : static_cast<uint8_t>(ctx->gpr[4]);
++    Memory::Write8(0x802A40E9u, flag);
++    const uint32_t display = Memory::Read32(Memory::Read32(0x80385FC8u) + 76);
++    Memory::Write8(display + 8, flag ? 2 : 1);
++}
++PPC_NATIVE_OVERRIDE_VOID(8051AF84, SetMultiFrame_HLE_8051af84, (CpuContext* ctx), (ctx));
 +
 +extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
 +{
@@ -5249,7 +5267,7 @@ diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
 diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 --- a/runtime/src/perf_diag.cpp
 +++ b/runtime/src/perf_diag.cpp
-@@ -13,11 +13,40 @@
+@@ -13,11 +13,42 @@
  #include <vector>
  
  #include "recomp_mod_loader.h"  // RecompMod::g_publishedGuestPc (perf PC sampler)
@@ -5269,6 +5287,8 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +extern "C" void aurora_switch_gx_worker_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void kartpad_gx_hle_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void aurora_switch_frame_worker_counters(uint64_t* out) __attribute__((weak));
++extern "C" void aurora_switch_gx_upload_counters(uint64_t* out) __attribute__((weak));
++extern "C" uint64_t kartpad_deko_bind_group_creates() __attribute__((weak));  // switch/deko/aurora/dk_objects.cpp
 +extern "C" void kartpad_deko_gpu_wait_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void kartpad_deko_present_counters(uint64_t* out) __attribute__((weak));
 +extern "C" void kartpad_dvd_counters(uint64_t* out) __attribute__((weak));
@@ -5290,7 +5310,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  
  // Part 0 diagnostics collector. See perf_diag.h / docs/AUDIO-PERF-PLAN.md.
  //
-@@ -53,11 +82,21 @@
+@@ -53,11 +84,21 @@
      int      audioQueuedMaxBytes = 0;
      uint64_t audioDrops = 0;
      uint64_t audioUnderruns = 0;
@@ -5312,7 +5332,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  
      void reset() { *this = Interval{}; }
  };
-@@ -152,7 +191,7 @@
+@@ -152,7 +193,7 @@
          "endFrame(ms) mean=%.2f max=%.2f | workerWait ms/s=%.2f max=%.2f viIntervalUs=%llu | "
          "coreMask=0x%x | audioTick ms/s=%.2f mean=%.2f max=%.2f | "
          "audio open=%s rate=%u ch=%u fmt=%d | queue(bytes) mean=%.0f min=%d max=%d limit=%u "
@@ -5321,7 +5341,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          totalFrames, (unsigned long long)iv.framesReal, (unsigned long long)iv.framesBlack,
          meanPeriodMs, minPeriodMs, maxPeriodMs, meanEndFrameMs, maxEndFrameMs, workerWaitMsPerSec,
          maxWorkerWaitMs, (unsigned long long)st.viRetraceUs, st.guestCoreMask, audioTickMsPerSec,
-@@ -160,8 +199,10 @@
+@@ -160,8 +201,10 @@
          st.audioOpenSeen ? (st.audioOpenOk ? "ok" : "FAIL") : "n/a", st.audioRate,
          st.audioChannels, st.audioFormat, meanQueued, iv.audioQueuedMinBytes,
          iv.audioQueuedMaxBytes, st.audioQueueLimit, (unsigned long long)iv.audioUnderruns,
@@ -5334,7 +5354,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
      return std::string(buf);
  }
  
-@@ -259,6 +300,273 @@
+@@ -259,6 +302,296 @@
  
  extern "C" void MkwReportNativeScene() __attribute__((weak));
  
@@ -5370,7 +5390,8 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +            if (race == lastRace) {
 +                std::snprintf(part, sizeof(part), " race t20=%u t24=%u", w20 - last20, w24 - last24);
 +                line += part;
-+                if (w20 - last20 > 30 && kartpad_prof_race_second) kartpad_prof_race_second();
++                // > 10, not > 30: a 3-4 player race with mp_60fps runs one tick per drawn frame and can draw < 30.
++                if (w20 - last20 > 10 && kartpad_prof_race_second) kartpad_prof_race_second();
 +            }
 +            lastRace = race;
 +            last20 = w20;
@@ -5482,6 +5503,28 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +            line += part;
 +        }
 +        std::copy(h, h + 24, lastGxh);
++    }
++    // Aurora's GX worker uploads (command_processor.cpp): unmerged/merged draws, GXInvalidateVtxCache,
++    // indexed-array uploads (count, KB) and array cache hits (count, KB not uploaded; perf.cfg gx_array_cache);
++    // run = merged draws appended by merge_draw_run (perf.cfg gx_merge_run).
++    static uint64_t lastGxu[17] = {};
++    if (aurora_switch_gx_upload_counters) {
++        uint64_t u[17] = {};
++        aurora_switch_gx_upload_counters(u);
++        auto d = [&](int i) { return static_cast<unsigned long long>(u[i] - lastGxu[i]); };
++        std::snprintf(part, sizeof(part), " | gxu draws=%llu merged=%llu run=%llu inval=%llu arr=%llu KB=%llu hit=%llu KB=%llu unifKB=%llu pt=%llu lit=%llu"
++                      " dig=%llu KB=%llu same=%llu bg=%llu rc=%llu/%llu",
++                      d(0), d(1), d(7), d(2), d(3), d(4) / 1024, d(5), d(6) / 1024, d(8) / 1024, d(9) / 1024,
++                      d(10) / 1024, d(11), d(12) / 1024, d(13), d(14), d(15), d(16));
++        line += part;
++        std::copy(u, u + 17, lastGxu);
++        if (kartpad_deko_bind_group_creates) {
++            static uint64_t lastAll = 0;
++            const uint64_t all = kartpad_deko_bind_group_creates();
++            std::snprintf(part, sizeof(part), " bgall=%llu", static_cast<unsigned long long>(all - lastAll));
++            line += part;
++            lastAll = all;
++        }
 +    }
 +    // Aurora's frame worker (aurora.cpp g_fwStats): cycles, then its wall ms/s sealing, waiting for the
 +    // producer's begin_frame, preparing (staging maps wait for the GPU) and encoding; then the producers'
@@ -5608,7 +5651,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  void ReporterLoop() {
      State& st = S();
      int reportCounter = 0;
-@@ -275,6 +583,7 @@
+@@ -275,6 +608,7 @@
              oneShot = FormatReport(snapshot, st);
          }
          WriteLine(oneShot);
@@ -5616,7 +5659,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          std::string pcLine = DrainPcReport(st);
          if (!pcLine.empty()) {
              WriteLine(pcLine);
-@@ -343,7 +652,17 @@
+@@ -343,7 +677,17 @@
      detail::State& st = detail::S();
      const auto now = detail::Clock::now();
      std::lock_guard<std::mutex> lock(st.mutex);
@@ -5634,7 +5677,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          ++st.iv.framesReal;
      } else {
          ++st.iv.framesBlack;
-@@ -355,6 +674,10 @@
+@@ -355,6 +699,10 @@
          st.iv.periodSumUs += us;
          if (us < st.iv.periodMinUs) st.iv.periodMinUs = us;
          if (us > st.iv.periodMaxUs) st.iv.periodMaxUs = us;
@@ -5645,7 +5688,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
      }
      st.haveLastPresent = true;
      st.lastPresent = now;
-@@ -419,6 +742,17 @@
+@@ -419,6 +767,17 @@
      ++st.iv.audioUnderruns;
  }
  
@@ -5663,7 +5706,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  void NoteAxBlocksPushed(int count) {
      if (count <= 0) return;
      detail::State& st = detail::S();
-@@ -432,6 +766,12 @@
+@@ -432,6 +791,12 @@
      ++st.iv.axTickCaps;
  }
  

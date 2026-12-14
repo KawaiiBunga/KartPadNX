@@ -55,12 +55,19 @@ In the launcher, pick **Mario Kart Wii** or **Retro Rewind** and press **Play** 
 other tabs: **Mods** (below), **Saves** (backups, made automatically before each start),
 **Licenses** (names, Miis, VR/BR), **Miis** (your Switch Miis, used by both games), **Game Files**
 (re-import or check the disc, add Retro Rewind) and **Settings** (volume, FPS counter,
-widescreen, launcher updates).
+widescreen, and **Update**).
 
-## Retro Rewind updates
+## Updates
 
-When Retro Rewind updates, build again (on the site or with the PC builder) and copy the new files
-over the old ones. Your saves are kept. The builder always takes the newest Retro Rewind straight
+When a new KartPadNX release or Retro Rewind version is out, the launcher says so at start, and
+**Settings > Update** shows what's new. **Update now** sends the game code from your SD card (`main.dol` and
+`StaticR.rel`, nothing else) to the KartPadNX build server, waits for the build, and installs the
+new launcher; new Retro Rewind files come straight from Retro Rewind's own servers. Your game files,
+saves, mods and settings stay. The build server isn't always online: when it's down, the launcher
+says so and nothing changes, and you can still update the old way below.
+
+Without the console updater: build again (on the site or with the PC builder) and copy the new
+files over the old ones. Your saves are kept. The builder always takes the newest Retro Rewind straight
 from Retro Rewind's own update feed, so there's nothing to wait for; only Retro Rewind gets
 rebuilt, and its files come out matching the game.
 

@@ -548,7 +548,12 @@ void __wrap_wgpuSamplerRelease(WGPUSampler sampler) {
     __real_wgpuSamplerRelease(sampler);
 }
 
+// Bind groups created since boot, every source (perf_diag gxu bgall=).
+static std::atomic<uint64_t> g_bindGroupCreates{0};
+uint64_t kartpad_deko_bind_group_creates() { return g_bindGroupCreates.load(std::memory_order_relaxed); }
+
 WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, WGPUBindGroupDescriptor const* d) {
+    g_bindGroupCreates.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
     WGPUBindGroup g = __real_wgpuDeviceCreateBindGroup(device, d);
     if (!g || !d || !R.device) return g;

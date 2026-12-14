@@ -12,7 +12,7 @@ comments) and is read once at startup. Without the file every key has its defaul
   placement, kept for A/B runs. Placement keys are documented at the top of
   `switch/src/perf_switch.cpp`.
 
-96 keys.
+103 keys.
 
 | Key | Kind | Default | Read in |
 |---|---|---|---|
@@ -53,8 +53,11 @@ comments) and is read once at startup. Without the file every key has its defaul
 | `gpu_barrier_dedupe` | opt | `1` | `switch/deko/backend_commands.cpp:420` |
 | `gpu_compression` | opt | `1` | `switch/deko/aurora/dk_objects.cpp:165` |
 | `gpu_depth_compression` | opt | `1` | `switch/deko/aurora/dk_objects.cpp:166` |
+| `gpu_guard` | opt | `0` | `switch/deko/backend_commands.cpp` (`synchronous_operation`): 1 = the 5 ms course-transition GPU guard poll on every GPU operation (diagnostic) |
+| `gpu_handheld_460` | setting | `1` | `switch/src/perf_switch.cpp:332` |
 | `gpu_fence_prewait` | opt | `1` | `switch/deko/device.cpp:353` |
 | `gpu_frame_trace` | opt | `0` | `switch/deko/backend_commands.cpp` (`trace_frame`) |
+| `gpu_skip_empty_passes` | opt | `1` | `switch/deko/backend_commands.cpp` (render pass End): a pass with no draw and no clear is skipped at replay, with its barrier |
 | `gpu_upload_defer` | opt | `1` | `switch/deko/backend_commands.cpp:1153` |
 | `gpu_resolve_snapshot` | opt | `0` | `build/wiicompiled-fpscr/aurora-main/lib/gfx/common.cpp` |
 | `gpu_light_barriers` | opt | `0` | `switch/deko/backend_commands.cpp` (`barrier`) |
@@ -64,7 +67,10 @@ comments) and is read once at startup. Without the file every key has its defaul
 | `gpu_timing` | opt | `0` | `switch/deko/backend_commands.cpp:486` |
 | `gpu_zcull` | opt | `0` | `switch/deko/device.cpp:684` |
 | `guest_mask` | setting | `0x2` | `switch/src/perf_switch.cpp:192` |
+| `gx_array_cache` | opt | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gx/command_processor.cpp` (`upload_array`): reuse an indexed vertex array uploaded earlier in the frame while its guest bytes are unwritten; 2 = also across GXInvalidateVtxCache |
 | `gx_diag` | opt | `0` | `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_copy.cpp:169`, `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_dl.cpp:245`, `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_pixel.cpp:85` … |
+| `gx_dl_run_cache` | opt | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gx/command_processor.cpp` (`append_cached_run`): reuse the compacted merged-primitive runs of display lists the GX HLE tagged (checked against the live bytes) |
+| `gx_merge_run` | opt | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gx/command_processor.cpp` (`merge_draw_run`): append runs of same-opcode draw commands to the merged draw in batches |
 | `gx_hle_drawdone_wait` | opt | `1` | `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_stubs.cpp:65` |
 | `gx_hle_frames` | opt | `1` | `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_hle_thread.cpp:527` |
 | `gx_hle_thread` | opt | `1` | `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_hle_thread.cpp:523` |
@@ -87,6 +93,7 @@ comments) and is read once at startup. Without the file every key has its defaul
 | `gxw_owned_batches` | opt | `1` | `build/wiicompiled-fpscr/aurora-main/lib/gx/fifo.cpp:110` |
 | `lyt_direct` | opt | `1` | `build/wiicompiled-fpscr/runtime/src/hle/gx/gx_dl.cpp:137` |
 | `mix_prio` | setting | `0x2C` | `switch/src/perf_switch.cpp:477` |
+| `mp_60fps` | opt | `1` RR / `0` vanilla | `build/wiicompiled-fpscr/runtime/src/hle/vi.cpp` (`SetMultiFrame_HLE_8051af84`): 1 = 3-4 player races at 60 fps (game default 30); RR's logic catches up below 60, vanilla would slow down |
 | `monolithic_cache` | setting | `1` | `build/wiicompiled-fpscr/aurora-main/lib/webgpu/gpu.cpp:752` |
 | `native_mtx_concat` | opt | `1` | `switch/src/native_matrix.cpp:82` |
 | `native_mtx_vec` | opt | `1` | `switch/src/native_vector.cpp:7` |

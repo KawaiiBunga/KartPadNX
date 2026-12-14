@@ -399,7 +399,9 @@ def main():
         sums.append(digest + '  ' + glsl.name)
     (out / 'aio-prebuilt/dksh/sources.sha256').write_text('\n'.join(sums) + '\n')
 
-    deps = first_dir(BLD / 'build/switch-fullapp/_deps', BLD / 'aio-prebuilt/deps')
+    # An AIO-built root keeps only *-build in _deps and the sources in aio-prebuilt/deps.
+    deps = first_dir(*[d for d in (BLD / 'build/switch-fullapp/_deps', BLD / 'aio-prebuilt/deps')
+                       if (d / f'{FETCH_DEPS[0]}-src').is_dir()] or [BLD / 'aio-prebuilt/deps'])
     for name in FETCH_DEPS:
         tk.copy_tree(deps / f'{name}-src', f'aio-prebuilt/deps/{name}-src',
                      skip={'.git', '.github', '__pycache__', 'tests', 'test', 'doc', 'docs', 'examples'})

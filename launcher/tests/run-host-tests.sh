@@ -7,7 +7,7 @@
 # built and run in its own fresh directory under work-dir (default: a new temp
 # directory), so the source tree is never written to.
 #
-# Needs g++ plus libsodium, OpenSSL (libcrypto), libcurl, libzstd and zlib headers.
+# Needs g++ plus OpenSSL (libcrypto), libcurl, libzstd and zlib headers.
 set -euo pipefail
 
 tests="$(cd "$(dirname "$0")" && pwd)"
@@ -50,9 +50,27 @@ run_test payload_test payload_fixture -- -DROMFS_PREFIX='"test_romfs/"' \
   "$tests/payload_test.cpp" "$src/payload/payload_service.cpp" "$src/app/self_path.cpp" \
   "$tests/switch_mock.cpp" -lzstd -lcrypto -Wl,--wrap=fwrite
 
-run_test manifest_test "" -- -DMKW_UPDATER_TEST_MOCKS \
-  "$tests/manifest_test.cpp" "$src/net/update_service.cpp" "$src/app/self_path.cpp" "$tests/switch_mock.cpp" \
-  -lsodium -lcrypto
+run_test release_check_test "" -- "$tests/release_check_test.cpp" "$src/net/release_check.cpp"
+
+zip_fixture() {
+  mkdir -p zipx/RetroRewind6/Binaries
+  printf 'old code' > zipx/RetroRewind6/Binaries/Code.pul
+  printf '6.13.5' > zipx/RetroRewind6/version.txt
+  printf 'untouched' > zipx/RetroRewind6/keep.txt
+  python3 - <<'PY'
+import zipfile
+with zipfile.ZipFile('zipx/update.zip', 'w') as z:
+    z.writestr('RetroRewind6/version.txt', '6.14.0')
+    z.writestr('RetroRewind6/', '')
+    z.writestr('RetroRewind6/Tracks/a.szs', 'A' * 5000, zipfile.ZIP_DEFLATED)
+    z.writestr('RetroRewind6/Binaries/Code.pul', 'new code')
+    z.writestr('riivolution/RetroRewind6.xml', '<xml/>')
+with zipfile.ZipFile('zipx/evil.zip', 'w') as z:
+    z.writestr('RetroRewind6/../escaped.txt', 'x')
+PY
+}
+
+run_test zip_extract_test zip_fixture -- "$tests/zip_extract_test.cpp" "$src/data/zip_extract.cpp" -lz
 
 run_test disc_service_test "" -- \
   "$tests/disc_service_test.cpp" "$src/disc/disc_service.cpp" "$src/data/game_paths.cpp" "$tests/stubs.cpp" \

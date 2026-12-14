@@ -11,7 +11,7 @@ work=/tmp/mkw-preview
 
 apt-get update -qq >/dev/null 2>&1 || true
 apt-get install -y -qq g++ libsdl2-dev libsdl2-ttf-dev libsdl2-image-dev libsdl2-mixer-dev libssl-dev \
-  libzstd-dev libcurl4-openssl-dev libsodium-dev zlib1g-dev nlohmann-json3-dev >/dev/null 2>&1
+  libzstd-dev libcurl4-openssl-dev zlib1g-dev nlohmann-json3-dev >/dev/null 2>&1
 
 mkdir -p "$work" "$out"
 srcs=$(find "$L/source" -name '*.cpp' ! -path '*/app/main.cpp' ! -path '*/app/input.cpp' ! -path '*/stubs/*')
@@ -22,7 +22,7 @@ g++ -std=c++20 -O1 -DMKW_PREVIEW -w \
   "$repo/switch/src/runtime/wii_common_key.cpp" "$repo/switch/src/runtime/wii_fst.cpp" \
   "$L/tools/preview/preview_main.cpp" "$L/tools/preview/preview_aes.cpp" \
   -o "$work/launcher-preview" \
-  $(sdl2-config --libs) -lSDL2_ttf -lSDL2_image -lSDL2_mixer -lssl -lcrypto -lzstd -lcurl -lsodium -lz -lpthread
+  $(sdl2-config --libs) -lSDL2_ttf -lSDL2_image -lSDL2_mixer -lssl -lcrypto -lzstd -lcurl -lz -lpthread
 
 cd "$work"
 python3 "$L/tools/preview/make_fixture.py" "$L"

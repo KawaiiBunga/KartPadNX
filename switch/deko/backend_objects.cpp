@@ -58,6 +58,7 @@ struct Layout {
 };
 std::unordered_map<WGPUBindGroupLayout, Layout> layouts;
 std::unordered_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
+uint64_t groupGeneration = 1;
 } // namespace kd
 
 // Object creation, external references and native queue operations share an
@@ -208,11 +209,14 @@ void kartpad_deko_group_create(WGPUBindGroup h, const WGPUBindGroupDescriptor *d
     g->entries.push_back(std::move(b));
   }
   kd::groups[h] = g;
+  ++kd::groupGeneration;
 }
 void kartpad_deko_group_ref(WGPUBindGroup h, int n) {
   kd::Lock l(kd::mutex);
   auto it = kd::groups.find(h);
-  if (it != kd::groups.end() && (it->second->refs += n) == 0)
+  if (it != kd::groups.end() && (it->second->refs += n) == 0) {
     kd::groups.erase(it);
+    ++kd::groupGeneration;
+  }
 }
 }

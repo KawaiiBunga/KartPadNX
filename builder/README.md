@@ -17,5 +17,5 @@ script's header has its full usage.
 | `generate-native-model.py`, `generate-native-scene.py`, `capture-flat-base.py` | native regions generated from your translation (run by CMake) |
 | `regen-runtime-patches.py`, `regen-sdl-audio-patch.py` | write `switch/patches/` back from an edited staged tree |
 | `build-launcher.sh <nopayload\|payload> build`, `pack-payloads.py` | the MKW Launcher; `payload` packs your games in (local only) |
-| `build-release.sh`, `make-manifest.py`, `sign-manifest.py`, `list-nro-romfs.py` | a public, game-free launcher release with a signed update manifest |
+| `list-nro-romfs.py` | list an NRO's RomFS; `--game-free` fails if it holds a game payload |
 | `check-deko-artifacts.py`, `check-launcher-deko-payloads.py` | check built images |

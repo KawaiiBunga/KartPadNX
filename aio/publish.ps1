@@ -3,20 +3,17 @@
 #
 #   powershell -ExecutionPolicy Bypass -File aio\publish.ps1 0.2.0
 #   powershell -ExecutionPolicy Bypass -File aio\publish.ps1 0.2.0 -Notes "Retro Rewind 6.13.5, mods tab"
+#   powershell -ExecutionPolicy Bypass -File aio\publish.ps1 0.6.0 -Notes docs\release-notes\0.6.0.md   # a notes file
 #
 # It: checks your changes are committed, pushes main, builds the launcher (launcher\build-native.ps1,
 # no Docker), builds the release (aio\release.ps1, about 20 minutes), and creates the GitHub release
 # with KartPadNX-Builder.zip attached, tagged at the commit it pushed. Releases are marked
-# pre-release unless you pass -Stable. It also attaches the launcher's in-app update: the game-free
-# mkw-launcher.nro, manifest.json and its Ed25519 signature manifest.json.sig (launcher\source\net\README.md).
+# pre-release unless you pass -Stable. The launcher only checks for a newer release tag than its own
+# version (launcher\CMakeLists.txt LAUNCHER_VERSION): bump that before publishing.
 #
-# One-time setup: install the GitHub CLI and log in, and give Python the signing library:
+# One-time setup: install the GitHub CLI and log in:
 #   winget install GitHub.cli
 #   gh auth login
-#   python -m pip install cryptography
-# The first run also makes the update signing key (private\release\mkw-release-ed25519.key, or the file
-# KPNX_RELEASE_KEY names) and pins it in launcher\source\net\release_key.h; commit that file and run again.
-# Keep a backup of the key: without it, players have to install the next launcher by hand.
 #
 # Still needs a Docker source build first (aio\release.ps1 -BuildRoot, docs/BUILDING-SWITCH.md) when
 # the runtime, Aurora, Dawn or the renderer shaders changed; release.ps1 stops and says so.
@@ -49,18 +46,13 @@ if (-not $git) {
 Need $git "git not found (install Git or GitHub Desktop)."
 $python = (Get-Command python -ErrorAction SilentlyContinue).Source
 Need $python "Python isn't on PATH (install it from python.org, then try again)."
-Need ((ExitCode $python -c "import cryptography") -eq 0) "Signing the launcher update needs one Python package. Run this once, then try again:`n  `"$python`" -m pip install cryptography"
-$key = if ($env:KPNX_RELEASE_KEY) { $env:KPNX_RELEASE_KEY } else { Join-Path $repo "private\release\mkw-release-ed25519.key" }
-if (-not (Test-Path $key)) {
-    # First publish with the updater: the signing key, and its public half pinned in the launcher.
-    Run $python (Join-Path $repo "builder\sign-manifest.py") --gen-key $key --write-header
-    Need $false "Made the launcher update signing key $key (back it up somewhere safe).`nlauncher\source\net\release_key.h now pins it: commit that file in GitHub Desktop, then run this again."
-}
-
 # The release's tag must hold exactly the code it was built from (the web builder reads its scripts there).
 Need ((& $git rev-parse --abbrev-ref HEAD) -eq "main") "Switch to the main branch first."
 Need (-not (& $git status --porcelain --untracked-files=no)) "You have uncommitted changes. Commit them in GitHub Desktop, then run this again."
 Need ((ExitCode $gh release view $Version) -ne 0) "A release called $Version already exists. Pick a new version number."
+# Launchers report a newer release by comparing tags with their own version, so they must match.
+$launcherVersion = [regex]::Match((Get-Content (Join-Path $repo "launcher\CMakeLists.txt") -Raw), 'set\(LAUNCHER_VERSION "([^"]*)"\)').Groups[1].Value
+Need ($Version -match "^v?$([regex]::Escape($launcherVersion))(\D|$)") "The launcher's version is $launcherVersion (launcher\CMakeLists.txt LAUNCHER_VERSION and launcher\include\mkw\services.h kLauncherVersion). Set both to $Version, commit, and run this again."
 
 Write-Host "`n== push main" -ForegroundColor Cyan
 Run $gh auth setup-git
@@ -77,23 +69,9 @@ $zip = Join-Path $aio "out\KartPadNX-Builder.zip"
 
 if (-not $Notes) { $Notes = "KartPadNX builder $Version. Download KartPadNX-Builder.zip, or build on the website." }
 
-Write-Host "`n== launcher update (game-free, signed)" -ForegroundColor Cyan
-# The same ELF the builder packs games into, so players' launchers compare equal to it (code_sha256).
-$update = Join-Path $aio "out\update"
-New-Item -ItemType Directory -Force $update | Out-Null
-$nro = Join-Path $update "mkw-launcher.nro"
-$manifest = Join-Path $update "manifest.json"
-$sig = Join-Path $update "manifest.json.sig"
-Run $python (Join-Path $aio "pipeline\nxtools.py") elf2nro (Join-Path $launcher "mkw_launcher.elf") $nro `
-    "--icon=$(Join-Path $repo 'launcher\assets\icon.jpg')" "--nacp=$(Join-Path $launcher 'mkw-launcher.nacp')" `
-    "--romfsdir=$(Join-Path $repo 'launcher\romfs')"
-Run $python (Join-Path $repo "builder\list-nro-romfs.py") $nro --game-free
-$channel = if ($Stable) { "stable" } else { "beta" }
-Run $python (Join-Path $repo "builder\make-manifest.py") $nro $Version --tag $Version --channel $channel --changelog $Notes --output $manifest
-Run $python (Join-Path $repo "builder\sign-manifest.py") $manifest --key $key --output $sig
-
 Write-Host "`n== GitHub release $Version" -ForegroundColor Cyan
-$releaseArgs = @("release", "create", $Version, $zip, $nro, $manifest, $sig, "--target", $commit, "--title", $Version, "--notes", $Notes)
+$notesArgs = if (Test-Path -LiteralPath $Notes -PathType Leaf) { @("--notes-file", $Notes) } else { @("--notes", $Notes) }
+$releaseArgs = @("release", "create", $Version, $zip, "--target", $commit, "--title", $Version) + $notesArgs
 if (-not $Stable) { $releaseArgs += "--prerelease" }
 Run $gh @releaseArgs
 Write-Host "`nPublished $Version. The web builder switches to it within 10 minutes." -ForegroundColor Green

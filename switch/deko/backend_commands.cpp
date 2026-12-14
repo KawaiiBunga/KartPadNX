@@ -23,6 +23,8 @@ std::unordered_map<WGPUCommandEncoder, std::shared_ptr<Commands>> encoders;
 std::unordered_map<WGPUCommandEncoder, int> encoderRefs;
 std::unordered_map<WGPUCommandBuffer, std::pair<std::shared_ptr<Commands>, int>> commands;
 std::unordered_map<WGPURenderPassEncoder, Pass> passes;
+WGPURenderPassEncoder lastPassHandle = nullptr;
+Pass *lastPass = nullptr;
 State state;
 #if defined(COS_DK_GPU_CHECKPOINTS) || defined(COS_DK_GPU_FLUSHES)
 namespace {
@@ -238,6 +240,10 @@ bool gpuOperationTracked = false;  // this operation's breadcrumb was begun (gpu
 // Course loads: the guard (switch/src/transition_guard.cpp) is asked at most every 5 ms;
 // R.synchronous follows it.
 bool synchronous_operation() {
+  // The guard is off by default (perf.cfg gpu_guard 0) and then never answers yes: skip the clock read,
+  // which cost a fifth of each recorded draw on the frame worker (Eden 4P profile).
+  static const bool guardOn = kartpad_opt && kartpad_opt("gpu_guard", 0) != 0;
+  if (!guardOn) return R.synchronous;
   static uint64_t nextCheck = 0;
   const uint64_t now = now_ns();
   if (now >= nextCheck) {
@@ -752,9 +758,12 @@ uint64_t offset(BoundGroup &g, Binding &b) {
 }
 void bind_stage(Stage &s, DkStage stage) {
   const uint32_t cacheStage = stage == DkStage_Vertex ? 0 : 1;
+  const auto dirty = [](uint32_t group) { return group < 32 && (state.dirtyGroups >> group & 1u) != 0; };
   for (auto &slot : s.slots) {
     if (slot.group >= state.groups.size())
       fatal("Invalid bind group");
+    if (!dirty(slot.group) && !(slot.kind == SlotBinding::Kind::Sampler && dirty(slot.samplerGroup)))
+      continue;
     auto &g = state.groups[slot.group];
     auto *b = binding(g, slot.binding);
     if (slot.kind == SlotBinding::Kind::Sampler) {
@@ -823,8 +832,15 @@ bool bind_pipeline() {
     dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);
     state.splitAlphaDirty = false;
   }
-  bind_stage(p->vs, DkStage_Vertex);
-  bind_stage(p->fs, DkStage_Fragment);
+  if (state.boundBindingGeneration != state.bindings.generation) {
+    state.boundBindingGeneration = state.bindings.generation;
+    state.dirtyGroups = ~0u;
+  }
+  if (state.dirtyGroups != 0) {
+    bind_stage(p->vs, DkStage_Vertex);
+    bind_stage(p->fs, DkStage_Fragment);
+    state.dirtyGroups = 0;
+  }
   return true;
 }
 #ifdef COS_DK_DEBUG_LIB
@@ -1111,6 +1127,8 @@ __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
   auto p = __real_wgpuCommandEncoderBeginRenderPass(e, desc);
   kd::Lock l(kd::mutex);
   auto view = kd::keep(desc->colorAttachments[0].view);
+  if (kd::lastPassHandle == p)
+    kd::lastPassHandle = nullptr;
   kd::passes[p] = {kd::required(kd::encoders, e, __func__), view, kd::str(desc->label)};
   auto depth = desc->depthStencilAttachment ? kd::keep(desc->depthStencilAttachment->view)
                                             : wgpu::TextureView{};
@@ -1119,7 +1137,12 @@ __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
   bool clearDepth =
       desc->depthStencilAttachment && desc->depthStencilAttachment->depthLoadOp == WGPULoadOp_Clear;
   float z = desc->depthStencilAttachment ? desc->depthStencilAttachment->depthClearValue : 1;
-  kd::record(e, [view, depth, color, clear, clearDepth, z, label = kd::passes[p].label] {
+  auto &newPass = kd::passes[p];
+  newPass.skip = std::make_shared<bool>(false);
+  newPass.work = clear || clearDepth;
+  kd::record(e, [view, depth, color, clear, clearDepth, z, label = newPass.label, skip = newPass.skip] {
+    if (*skip)
+      return;
     kd::GpuCheckpoint checkpoint("begin render pass");
     kd::open();
     kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u, true);  // perf.cfg gpu_zcull: device.cpp
@@ -1164,10 +1187,16 @@ __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
 }
 void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
   kd::Lock l(kd::mutex);
+  static const bool skipEmpty = !kartpad_opt || kartpad_opt("gpu_skip_empty_passes", 1) != 0;
   const auto &pass = kd::required(kd::passes, p, __func__);
   auto target = pass.target;
   auto label = pass.label;
-  kd::record_pass(p, [target, label] {
+  auto skip = pass.skip;
+  if (skipEmpty && !pass.work && skip)
+    *skip = true;
+  kd::record_pass(p, [target, label, skip] {
+    if (skip && *skip)
+      return;
     kd::GpuCheckpoint checkpoint("end render pass");
     // The zcull flag here too, so the next pass begin's barrier (which carries it) is deduplicated.
     kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u, true);
@@ -1207,6 +1236,8 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
     checkpoint.finish(true);
   });
   __real_wgpuRenderPassEncoderEnd(p);
+  if (kd::lastPassHandle == p)
+    kd::lastPassHandle = nullptr;
   kd::passes.erase(p);
 }
 void __wrap_wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipeline h) {
@@ -1217,13 +1248,36 @@ void __wrap_wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURender
 void __wrap_wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder p, uint32_t i, WGPUBindGroup h,
                                               size_t n, const uint32_t *offsets) {
   kd::Lock l(kd::mutex);
-  auto g = h ? kd::required(kd::groups, h, __func__) : nullptr;
   std::array<uint32_t, 8> o{};
   if (n > o.size())
     swdk::fatal("Too many dynamic offsets");
   if (n)
     std::copy_n(offsets, n, o.begin());
-  kd::record_pass(p, [i, g, o] { kd::state.groups.at(i) = {g, o}; });
+  auto &pass = kd::pass_for(p);
+  if (h && i < pass.lastGroups.size() && pass.lastGroups[i] == h &&
+      pass.lastGroupsGeneration[i] == kd::groupGeneration) {
+    // The replay state already holds this group (set by this pass's earlier full record).
+    pass.commands->emplace_back([i, o] {
+      auto &bound = kd::state.groups[i];
+      if (bound.offsets != o) {
+        bound.offsets = o;
+        kd::state.dirtyGroups |= 1u << i;
+      }
+    });
+    return;
+  }
+  auto g = h ? kd::required(kd::groups, h, __func__) : nullptr;
+  if (i < pass.lastGroups.size()) {
+    pass.lastGroups[i] = h;
+    pass.lastGroupsGeneration[i] = kd::groupGeneration;
+  }
+  pass.commands->emplace_back([i, g = std::move(g), o] {
+    auto &bound = kd::state.groups.at(i);
+    if (bound.group != g || bound.offsets != o) {
+      bound = {g, o};
+      kd::state.dirtyGroups |= 1u << i;
+    }
+  });
 }
 void __wrap_wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y, float w,
                                              float h, float near, float far) {
@@ -1246,7 +1300,7 @@ void __wrap_wgpuRenderPassEncoderSetScissorRect(WGPURenderPassEncoder p, uint32_
 void kartpad_deko_pass_clear(WGPURenderPassEncoder p, const float color[4], bool clearColor, bool clearAlpha,
                              bool clearDepth, float depth, unsigned x, unsigned y, unsigned width, unsigned height) {
   const std::array<float, 4> c{color[0], color[1], color[2], color[3]};
-  kd::record_pass(p, [=] {
+  kd::record_pass_work(p, [=] {
     const uint32_t mask = (clearColor ? uint32_t(DkColorMask_RGB) : 0u) | (clearAlpha ? uint32_t(DkColorMask_A) : 0u);
     const bool depthToo = clearDepth && kd::state.depthTarget;
     if ((!mask && !depthToo) || width == 0 || height == 0)
@@ -1299,12 +1353,12 @@ void __wrap_wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder p, uint32
 }
 void __wrap_wgpuRenderPassEncoderDraw(WGPURenderPassEncoder p, uint32_t count, uint32_t instances,
                                       uint32_t first, uint32_t firstInstance) {
-  kd::record_pass(p, [=] { kd::draw(false, count, instances, first, 0, firstInstance); });
+  kd::record_pass_work(p, [=] { kd::draw(false, count, instances, first, 0, firstInstance); });
 }
 void __wrap_wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t count,
                                              uint32_t instances, uint32_t first, int32_t base,
                                              uint32_t firstInstance) {
-  kd::record_pass(p, [=] { kd::draw(true, count, instances, first, base, firstInstance); });
+  kd::record_pass_work(p, [=] { kd::draw(true, count, instances, first, base, firstInstance); });
 }
 void __wrap_wgpuQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer *b) {
   swdk::frame_prewait();  // the GPU wait for the next frame's slot, outside the lock (dk.h)

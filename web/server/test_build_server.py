@@ -25,11 +25,14 @@ FAKE_PIPELINE = r'''
 import argparse, json, pathlib, time
 ap = argparse.ArgumentParser()
 ap.add_argument('--out'); ap.add_argument('--disc'); ap.add_argument('--data'); ap.add_argument('--rr', action='store_true')
+ap.add_argument('--nro-only', action='store_true')
 a, _ = ap.parse_known_args()
 out = pathlib.Path(a.out)
-(out / 'switch/kartpad/data/sys').mkdir(parents=True, exist_ok=True)
-(out / 'switch/kartpad/data/sys/boot.bin').write_bytes(b'BOOT' * 256)
-(out / 'INSTALL.txt').write_text('copy to SD')
+disc = pathlib.Path(a.disc)
+if not a.nro_only:
+    (out / 'switch/kartpad/data/sys').mkdir(parents=True, exist_ok=True)
+    (out / 'switch/kartpad/data/sys/boot.bin').write_bytes(b'BOOT' * 256)
+    (out / 'INSTALL.txt').write_text('copy to SD')
 print('@@' + json.dumps({'stage': 'build-base', 'title': 'Compiling'}), flush=True)
 print('fake log line', flush=True)
 print(r'reading C:\Users\someone\KartPadNX\private\web-builder\jobs\x\upload.iso from 192.168.1.165:5000 and fe80:0:0:0:1:2:3:4', flush=True)
@@ -37,7 +40,7 @@ print('@@' + json.dumps({'progress': 'x', 'done': 1, 'total': 2}), flush=True)
 print('@@' + json.dumps({'rr_version': '9.9.9' if a.rr else None}), flush=True)
 nro = pathlib.Path(a.out) / 'switch/mkw-launcher.nro'
 nro.parent.mkdir(parents=True, exist_ok=True)
-nro.write_bytes(b'NRO0' + pathlib.Path(a.disc).read_bytes()[:16])
+nro.write_bytes(b'NRO0' + ((disc / 'main.dol') if disc.is_dir() else disc).read_bytes()[:16])
 '''
 
 
@@ -163,8 +166,60 @@ def main():
     finally:
         server.terminate()
         server.wait()
+    device_jobs(tmp, fake)
     print('FAILED' if FAILED else 'All web builder tests passed.')
     return 1 if FAILED else 0
+
+
+def device_jobs(tmp, fake):
+    """The launcher's update: main.dol + StaticR.rel in, launcher NRO (with its hash) out. In-process,
+    so the two expected hashes can be those of stand-in files."""
+    import hashlib
+    import threading
+    dol, rel = b'DOL' * 1000, b'REL' * 1000
+    build_server.CODE_FILES = {'main.dol': hashlib.sha256(dol).hexdigest(), 'StaticR.rel': hashlib.sha256(rel).hexdigest()}
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    threading.Thread(target=build_server.main, daemon=True, args=([
+        '--work', str(tmp / 'work2'), '--origin', 'https://example.github.io', '--port', str(port),
+        '--python', sys.executable, '--pipeline', str(fake), '--', '--fake'],)).start()
+    base = f'http://127.0.0.1:{port}'
+    for _ in range(50):
+        try:
+            call(base, 'GET', '/api/status')
+            break
+        except OSError:
+            time.sleep(0.2)
+    code, job = call(base, 'POST', '/api/device-jobs', body={'rr': True})
+    check(code == 201 and job['files'] == ['StaticR.rel', 'main.dol'], 'device job created')
+    jid, tok = job['id'], job['token']
+    code, _ = call(base, 'PUT', f'/api/jobs/{jid}/file/boot.bin', tok, data=b'x')
+    check(code == 409, 'only main.dol and StaticR.rel accepted')
+    code, s = call(base, 'PUT', f'/api/jobs/{jid}/file/main.dol', tok, data=dol)
+    check(code == 200 and s['state'] == 'uploading', 'main.dol accepted, waiting for StaticR.rel')
+    code, _ = call(base, 'GET', f'/api/jobs/{jid}/nro', tok)
+    check(code == 409, 'no NRO before the build')
+    code, s = call(base, 'PUT', f'/api/jobs/{jid}/file/StaticR.rel', tok, data=rel)
+    check(code == 200 and s['state'] in ('queued', 'building', 'done'), 'both files in: build queued')
+    for _ in range(100):
+        code, s = call(base, 'GET', f'/api/jobs/{jid}', tok)
+        if s['state'] in ('done', 'failed'):
+            break
+        time.sleep(0.2)
+    want = b'NRO0' + dol[:16]
+    check(s['state'] == 'done' and s['rr_version'] == '9.9.9' and s['version'] == 'local checkout'
+          and s['nro_size'] == len(want) and s['nro_sha256'] == hashlib.sha256(want).hexdigest(),
+          f'device build done with version, size and hash ({s["state"]} {s["error"]})')
+    out = tmp / 'work2/jobs' / jid / 'out'
+    check(not (out / 'INSTALL.txt').exists(), 'built with --nro-only (no SD card game files)')
+    code, raw = call(base, 'GET', f'/api/jobs/{jid}/nro', tok)
+    check(code == 200 and raw == want, 'NRO download')
+    check(not (tmp / 'work2/jobs' / jid / 'code').exists(), 'uploaded code files deleted after the build')
+    code, job2 = call(base, 'POST', '/api/device-jobs', body={'rr': False})
+    code, r = call(base, 'PUT', f'/api/jobs/{job2["id"]}/file/main.dol', job2['token'], data=b'other game')
+    code2, s2 = call(base, 'GET', f'/api/jobs/{job2["id"]}', job2['token'])
+    check(code == 400 and 'RMCP01' in r['error'] and s2['state'] == 'failed', 'another game version refused')
 
 
 if __name__ == '__main__':

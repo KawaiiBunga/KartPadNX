@@ -75,8 +75,8 @@ void MainScreen::BuildGameFiles(app::App& app) {
 namespace {
 
 void InstallUpdate(app::App& app) {
-    if (!mkw::Updates().StartDownloadAndInstall()) return;
-    PushJob(app, "Installing update", "Downloading and checking the signed release.", []() { return mkw::Updates().Poll(); },
+    if (!mkw::Updates().StartInstall()) return;
+    PushJob(app, "Updating", "Your game files, saves and settings stay as they are.", []() { return mkw::Updates().Poll(); },
             []() { mkw::Updates().Cancel(); }, [&app](bool ok) {
                 if (!ok) return;
                 app.overlay().ShowModal(ui::Modal{"Update installed",
@@ -84,21 +84,18 @@ void InstallUpdate(app::App& app) {
                                                   {{"Later", nullptr, false},
                                                    {"Restart now", [&app]() {
                                                         if (mkw::Updates().RelaunchIntoNewVersion()) app.RequestExit();
+                                                        else app.Toast("Close MKW Launcher and open it again.", 4.0f);
                                                     }, true}}});
             });
 }
 
-void OfferUpdate(app::App& app) {
+void ShowNewVersion(app::App& app) {
     const mkw::UpdateInfo info = mkw::Updates().Latest();
     if (!info.available) {
         app.Toast("You have the latest version.", 2.5f);
         return;
     }
-    char size[32];
-    std::snprintf(size, sizeof size, "%.1f MB", static_cast<double>(info.downloadSize) / (1024.0 * 1024.0));
-    app.overlay().ShowModal(ui::Modal{"Update to " + info.version + " (" + size + ")?",
-                                      info.changelog.empty() ? std::string("No release notes.") : info.changelog,
-                                      {{"Later", nullptr, false}, {"Install", [&app]() { InstallUpdate(app); }, true}}});
+    app.Push(std::make_unique<UpdateScreen>(info, [&app]() { InstallUpdate(app); }));
 }
 
 }  // namespace
@@ -148,18 +145,18 @@ void MainScreen::BuildSettings(app::App& app) {
                                }));
         y += gap;
     }
-    auto* update = Add<ui::ListRow>(Rect{right, y, w, h}, "Launcher updates", []() {
-        const mkw::UpdateInfo info = mkw::Updates().Latest();
-        return info.available ? info.version + " available" : std::string("v") + mkw::kLauncherVersion;
+    auto* update = Add<ui::ListRow>(Rect{right, y, w, h}, "Update", []() {
+        return std::string(mkw::Updates().Latest().available ? "Update available" : "Up to date");
     }, [&app]() {
         if (mkw::Updates().Latest().available) {
-            OfferUpdate(app);
+            ShowNewVersion(app);
             return;
         }
-        if (!mkw::Updates().StartCheck(true)) return;
-        PushJob(app, "Checking for updates", "Asking GitHub for the latest release.", []() { return mkw::Updates().Poll(); },
+        if (!mkw::Updates().StartCheck()) return;
+        PushJob(app, "Checking for a new version", "Asking GitHub and Retro Rewind for their latest versions.",
+                []() { return mkw::Updates().Poll(); },
                 []() { mkw::Updates().Cancel(); }, [&app](bool ok) {
-                    if (ok) OfferUpdate(app);
+                    if (ok) ShowNewVersion(app);
                 });
     });
     update->SetIcon(ui::icon::kUpdate);

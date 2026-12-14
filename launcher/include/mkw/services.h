@@ -16,18 +16,17 @@ namespace mkw {
 
 inline constexpr const char* kLauncherTitle = "MKW Launcher";
 inline constexpr const char* kLauncherAuthor = "kawaii";
-inline constexpr const char* kLauncherVersion = "1.0.0";
+inline constexpr const char* kLauncherVersion = "0.6.0";  // the KartPadNX release; CMakeLists.txt LAUNCHER_VERSION too
 
 inline constexpr const char* kLauncherNroPath = "sdmc:/switch/mkw-launcher.nro";
 inline constexpr const char* kLauncherDir = "sdmc:/switch/mkw-launcher";
 inline constexpr const char* kGamesDir = "sdmc:/switch/mkw-launcher/.games";
-inline constexpr const char* kUpdateDir = "sdmc:/switch/mkw-launcher/update";
 inline constexpr const char* kSavesDir = "sdmc:/switch/mkw-launcher/saves";
 inline constexpr const char* kLauncherConfig = "sdmc:/switch/mkw-launcher/config.json";
 inline constexpr const char* kGameDataDir = "sdmc:/switch/kartpad/data";
 
 // Where this launcher NRO lives on SD: argv[0] when hbloader passed one, else kLauncherNroPath.
-// The updater replaces this file and the game returns to it.
+// The game returns to it.
 void SetLauncherSelfPath(const char* argv0);
 const std::string& LauncherSelfPath();
 
@@ -90,24 +89,50 @@ public:
     virtual ~PayloadService() = default;
 };
 
-// ---- Updater (source/net) ----------------------------------------------------------------
+// ---- Updates (source/net) -----------------------------------------------------------------
+// The check asks GitHub for the newest KartPadNX release and Retro Rewind's own feed for its newest
+// version. The update runs on this console: the KartPadNX update server (the owner's PC, reached
+// through the address in the repo's builder-url branch) builds the new launcher from this SD card's
+// main.dol and StaticR.rel, and Retro Rewind's own update zips bring RetroRewind6 to the version it
+// was built for. The game files, saves and settings stay.
 struct UpdateInfo {
-    bool available = false;
-    std::string version;     // release tag
-    std::string changelog;   // markdown-ish plain text
-    std::uint64_t downloadSize = 0;
+    bool available = false;  // a newer release, or a newer Retro Rewind than the SD card's
+    std::string version;     // the newest release's tag, when newer than kLauncherVersion
+    std::string rrVersion;   // the newest Retro Rewind, when newer than the SD card's RetroRewind6
+    std::string rrInstalled; // the SD card's Retro Rewind version, or ""
+    std::string notes;       // what's new: every newer release's notes, newest first (PlainNotes text)
 };
 
 class UpdateService {
 public:
-    virtual bool StartCheck(bool force) = 0;  // respects a 6 h throttle unless force
-    virtual bool StartDownloadAndInstall() = 0;
+    virtual bool StartCheck() = 0;
+    virtual bool StartInstall() = 0;  // build on the update server, download, install; Poll() reports it
+    virtual bool RelaunchIntoNewVersion() = 0;  // after an install: load the new NRO when the app exits
     virtual JobStatus Poll() = 0;
     virtual UpdateInfo Latest() = 0;
-    virtual bool RelaunchIntoNewVersion() = 0;
     virtual void Cancel() = 0;
     virtual ~UpdateService() = default;
 };
+
+// source/net/release_check.cpp (no network: host-tested)
+// The newest non-draft release (pre-releases count) in a GitHub releases list, compared with
+// `current` by its numbers ("v0.6.0-Beta" = 0.6.0).
+// `notes` gets the notes of every release newer than `current`, newest first.
+UpdateInfo NewestRelease(const std::string& releasesJson, const char* current);
+// Release notes (GitHub markdown) as plain text: no #, **, ` or link targets.
+std::string PlainNotes(const std::string& markdown);
+// a > b by their dotted numbers; a tag without numbers is never newer.
+bool VersionNewer(const std::string& a, const std::string& b);
+// The update server from the builder-url branch's server.txt: "https://host[:port]", or "" when
+// it is closed or the text is not an https address.
+std::string UpdateServerAddress(const std::string& text);
+// The Retro Rewind update zips to apply, oldest first: feed versions after `installed`, up to and
+// including `target`, on Retro Rewind's CDN only.
+struct RetroRewindStep {
+    std::string version, url;
+};
+std::vector<RetroRewindStep> RetroRewindSteps(const std::string& feed, const std::string& installed,
+                                              const std::string& target);
 
 // ---- Accessors (implemented by each module; a stub returns a fake for UI work) -----------------
 DiscService& Disc();

@@ -71,6 +71,7 @@ void MainScreen::OnEnter(app::App& app) {
         entered_ = true;
         selected_ = app.settings().lastVariant == 1 ? Variant::RetroRewind : Variant::Vanilla;
         profileVariant_ = selected_;
+        mkw::Updates().StartCheck();  // in the background; Update() tells the player if an update exists
     }
     Build(app);
 }
@@ -122,6 +123,10 @@ void MainScreen::Update(app::App& app, const app::Input& in, float dt) {
         return;
     }
     plusWasHeld_ = in.plusHeld;
+    if (!newVersionShown_ && mkw::Updates().Latest().available) {
+        newVersionShown_ = true;
+        app.Toast("Update available: see Settings > Update.", 5.0f);
+    }
     Screen::Update(app, in, dt);
 }
 

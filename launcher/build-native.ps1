@@ -42,7 +42,7 @@ $elf = Join-Path $Out "mkw_launcher.elf"
 $link = @("-specs=$DevkitPro\libnx\switch.specs") + $arch + @("-Wl,--gc-sections") + $objs + @(
     "-L$DevkitPro\libnx\lib", "-L$DevkitPro\portlibs\switch\lib", "-Wl,--start-group",
     "-lSDL2_ttf", "-lSDL2_image", "-lSDL2", "-lharfbuzz", "-lfreetype", "-lbz2", "-lpng16", "-ljpeg", "-lwebp", "-lwebpdemux",
-    "-lcurl", "-lmbedtls", "-lmbedx509", "-lmbedcrypto", "-lsodium", "-lzstd", "-lz",
+    "-lcurl", "-lmbedtls", "-lmbedx509", "-lmbedcrypto", "-lzstd", "-lz",
     "-lEGL", "-lglapi", "-ldrm_nouveau", "-lstdc++", "-lnx", "-lm", "-lpthread", "-Wl,--end-group", "-o", $elf)
 & $gxx @link
 if ($LASTEXITCODE) { throw "linking the launcher failed" }

@@ -48,13 +48,15 @@ GROUPS = [
                          'runtime/include/nand_path.h', 'runtime/src/system_bridge.cpp',
                          'runtime/include/wii_es_crypto.h']),
     ('runtime-audio', ['runtime/src/hle/audio/*', 'runtime/*/audio_backend.*', 'runtime/src/music_attenuation.cpp']),
-    ('runtime-gx', ['runtime/src/hle/gx/*', 'runtime/include/gx_hle_thread.h', 'runtime/include/aurora_events.h']),
+    ('runtime-gx', ['runtime/src/hle/gx/*', 'runtime/include/gx_hle_thread.h', 'runtime/include/aurora_events.h',
+                    'runtime/include/gx_guest_write.h']),
     ('runtime-input', ['runtime/src/hle/input/*']),
     ('runtime-net', ['runtime/src/hle/net/*']),
-    ('aurora-gx', ['aurora-main/lib/gx/*', 'aurora-main/lib/dolphin/gx/*', 'aurora-main/cmake/aurora_gx.cmake']),
+    ('aurora-gx', ['aurora-main/lib/gx/*', 'aurora-main/lib/dolphin/gx/*', 'aurora-main/cmake/aurora_gx.cmake',
+                   'aurora-main/include/dolphin/gx/GXAurora.h']),
     ('aurora-graphics', ['aurora-main/lib/gfx/*', 'aurora-main/lib/webgpu/*', 'aurora-main/lib/switch/*',
                          'aurora-main/lib/sqlite_utils.hpp', 'aurora-main/lib/aurora.cpp', 'aurora-main/lib/window.cpp',
-                         'aurora-main/lib/imgui.cpp']),
+                         'aurora-main/lib/imgui.cpp', 'aurora-main/lib/imgui.hpp']),
     ('aurora-input', ['aurora-main/lib/input.*', 'aurora-main/lib/dolphin/pad/*', 'aurora-main/lib/dolphin/si/*']),
 ]
 

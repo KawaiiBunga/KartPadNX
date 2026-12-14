@@ -53,6 +53,23 @@ private:
     std::function<void(bool ok)> done_;
 };
 
+// What an update brings (the new versions and the releases' notes), then Update now or Later.
+// Up/Down scroll the notes.
+class UpdateScreen : public Screen {
+public:
+    UpdateScreen(mkw::UpdateInfo info, std::function<void()> install);
+
+    void OnEnter(app::App& app) override;
+    void Update(app::App& app, const app::Input& in, float dt) override;
+    void Draw(app::App& app, ui::Canvas& canvas) override;
+
+private:
+    mkw::UpdateInfo info_;
+    std::function<void()> install_;
+    std::vector<std::string> lines_;  // the notes wrapped to the panel, made on the first draw
+    int scroll_ = 0;
+};
+
 // Lists the RetroRewind6 folders the user can import. Same finish behaviour as ImportScreen.
 class RrImportScreen : public Screen {
 public:
