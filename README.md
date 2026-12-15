@@ -170,6 +170,8 @@ are both GPL-3.0. Bundled libraries keep their own licenses (see
 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) and `switch/deko/THIRD_PARTY.md`). Mario Kart Wii
 belongs to Nintendo. This project isn't affiliated with or endorsed by Nintendo.
 
-## Support
+## Support My Work
 
-If you like what I do, you can support me here: https://ko-fi.com/kawaiibunga
+If you find my projects useful, consider supporting me on Ko-fi! Your support helps me continue creating and maintaining cool and useful things.
+
+[![Support me on Ko-fi](https://cdn.prod.website-files.com/5c14e387dab576fe667689cf/670f5a02fcf48af59c591185_support_me_on_kofi_dark.avif)](https://ko-fi.com/kawaiibunga)
