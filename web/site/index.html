@@ -31,6 +31,18 @@
     <button id="go" disabled>Build</button>
   </section>
 
+  <section id="update" class="card">
+    <h2>Already installed? Update it</h2>
+    <p class="note">No disc file needed. Put your Switch's SD card in this computer first.</p>
+    <button id="sd" hidden>Choose SD card and update</button>
+    <div id="sd-files">
+      <label class="file"><input id="dol" type="file" accept=".dol"><span>Choose <strong>main.dol</strong><br>switch/kartpad/data/sys</span></label>
+      <label class="file"><input id="rel" type="file" accept=".rel"><span>Choose <strong>StaticR.rel</strong><br>switch/kartpad/data/files/rel</span></label>
+      <button id="sd-go" disabled>Update</button>
+    </div>
+    <p id="sd-status" class="note" aria-live="polite"></p>
+  </section>
+
   <section id="progress" class="card" hidden>
     <h2>2. Building</h2>
     <p id="phase" aria-live="polite">Uploading…</p>
@@ -53,7 +65,7 @@
     <summary>Help</summary>
     <ul>
       <li><strong>"Wrong disc"?</strong> Only the European (PAL) disc works, not the US or Japanese one.</li>
-      <li><strong>Retro Rewind updated?</strong> Build again here and copy the new files over the old ones. Your saves stay.</li>
+      <li><strong>Retro Rewind updated?</strong> Open MKW Launcher and go to Settings &gt; Update. If your launcher is older than 0.6.1, use "Already installed? Update it" above once. Your saves stay.</li>
       <li><strong>Mods?</strong> Put mod folders in <code>/switch/kartpad/mods/</code> on your SD card, then turn them on in the launcher's Mods tab.</li>
       <li><strong>Upload stopped?</strong> Reload the page and pick the same file. It picks up where it left off.</li>
       <li><strong>Game crashed?</strong> <a href="https://github.com/KawaiiBunga/KartPadNX/issues">Tell us here</a>.</li>

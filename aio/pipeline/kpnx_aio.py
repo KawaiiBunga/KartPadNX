@@ -1166,7 +1166,7 @@ def zstd_compress(raw):
     return r.stdout
 
 
-def pack_launcher(run, nros, out_dir):
+def pack_launcher(run, nros, out_dir, rr_version):
     """builder/pack-payloads.py + the launcher's nx_create_nro, without recompiling it."""
     sys.path.insert(0, str(HERE))
     import nxtools
@@ -1187,6 +1187,8 @@ def pack_launcher(run, nros, out_dir):
         entries.append({'variant': p['variant'], 'file': p['payload'], 'raw_size': len(raw),
                         'raw_sha256': hashlib.sha256(raw).hexdigest(), 'zst_size': len(comp),
                         'build_stamp': stamp.group(0).decode() if stamp else 'KARTPAD-BUILD unknown'})
+        if profile == 'retro-rewind':
+            entries[-1]['rr_version'] = rr_version   # the launcher's update check compares it with the feed
         log(f'packed {p["payload"]}: {len(raw):,} -> {len(comp):,} bytes')
     (stage_dir / 'payload/payloads.json').write_text(json.dumps({'schema': 1, 'payloads': entries}, indent=2),
                                                     encoding='utf-8')
@@ -1525,7 +1527,7 @@ def main():
                         f'falling back to {rr_specs[i + 1]["version"]}')
         need_devkitpro()
         stage('launcher', 'Packing the launcher')
-        dest = pack_launcher(run, nros, args.out)
+        dest = pack_launcher(run, nros, args.out, rr_spec['version'])
         sha = sha256_file(dest)
         rr = rr_spec['version']
         emit(rr_version=rr if args.rr else None)

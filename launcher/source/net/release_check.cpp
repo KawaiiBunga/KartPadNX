@@ -50,6 +50,10 @@ bool VersionNewer(const std::string& a, const std::string& b) {
     return !va.empty() && OlderThan(VersionNumbers(b), va);
 }
 
+std::string OlderRetroRewind(const std::string& files, const std::string& game) {
+    return !game.empty() && VersionNewer(files, game) ? game : files;
+}
+
 UpdateInfo NewestRelease(const std::string& releasesJson, const char* current) {
     UpdateInfo newest;
     struct Rel {

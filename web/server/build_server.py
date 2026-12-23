@@ -69,6 +69,9 @@ CODE_FILES = {'main.dol': '80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e9
               'StaticR.rel': '16d9d146112541fefea701ecb5bc1a496f9d50e4a752fbb5b6778e7c6399f67d'}
 CODE_MAX = 16 << 20
 NRO_OUTPUT_SIZE = 256 << 20      # one launcher-only result
+# Launchers before 0.6.1 send no version. They can't replace themselves, but would still update
+# RetroRewind6, which leaves a game that can't get online: turn them away before they change anything.
+OLD_LAUNCHER = 'New update requires manual build: kawaiibunga.github.io/KartPadNX'
 WRONG_GAME = 'This is not Mario Kart Wii PAL (RMCP01) revision 0.'
 
 ARGS = None
@@ -486,6 +489,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(201, {'id': job['id'], 'token': job['token'], 'chunk': CHUNK})
             if path == '/api/device-jobs':
                 req = self.body_json()
+                if not req.get('launcher'):
+                    return self.reply(409, {'error': OLD_LAUNCHER})
                 with LOCK:
                     active = sum(j['state'] in ('uploading', 'queued') and not j['internal'] for j in JOBS.values())
                     if active >= MAX_ACTIVE:

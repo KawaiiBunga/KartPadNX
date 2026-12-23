@@ -36,6 +36,9 @@ int main() {
     Expect(NewestRelease(R"([{"tag_name": "0.10.0"}])", "0.9.3").available, "numbers compare as numbers, not text");
     Expect(NewestRelease(R"([{"tag_name": "0.6"}, {"tag_name": "0.6.0.1"}])", "0.6.0").version == "0.6.0.1",
            "missing parts count as 0; the highest tag wins whatever the order");
+    Expect(mkw::OlderRetroRewind("6.14.3", "6.14.0") == "6.14.0" && mkw::OlderRetroRewind("6.14.0", "6.14.3") == "6.14.0" &&
+               mkw::OlderRetroRewind("6.14.3", "") == "6.14.3",
+           "the older of the Retro Rewind files and the game decides if there is an update");
     Expect(!NewestRelease("not json", "0.6.0").available, "bad response: nothing to offer");
     Expect(!NewestRelease(R"({"message": "API rate limit exceeded"})", "0.6.0").available, "error object: nothing to offer");
 

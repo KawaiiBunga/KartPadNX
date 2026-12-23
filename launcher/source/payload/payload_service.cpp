@@ -28,6 +28,7 @@ struct BundledPayloadMeta {
     uint64_t rawSize = 0;
     std::string expectedSha256;
     std::string buildStamp;
+    std::string rrVersion;
 };
 
 class PayloadServiceImpl : public PayloadService {
@@ -95,6 +96,7 @@ private:
                 meta.rawSize = (p.contains("raw_size") && p["raw_size"].is_number_unsigned()) ? p["raw_size"].get<uint64_t>() : 0;
                 meta.expectedSha256 = (p.contains("raw_sha256") && p["raw_sha256"].is_string()) ? p["raw_sha256"].get<std::string>() : "";
                 meta.buildStamp = (p.contains("build_stamp") && p["build_stamp"].is_string()) ? p["build_stamp"].get<std::string>() : "";
+                meta.rrVersion = (p.contains("rr_version") && p["rr_version"].is_string()) ? p["rr_version"].get<std::string>() : "";
                 m_manifest.push_back(meta);
             }
             m_manifestLoaded = true;
@@ -398,6 +400,7 @@ public:
             info.bundled = true;
             info.rawSize = meta.rawSize;
             info.buildStamp = meta.buildStamp;
+            info.rrVersion = meta.rrVersion;
 
             std::string out_final = std::string(kGamesDir) + "/" + meta.variantId + ".nro";
             struct stat st;

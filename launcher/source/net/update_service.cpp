@@ -100,6 +100,13 @@ class UpdateServiceImpl : public UpdateService {
 
     void Fail(const std::string& msg) { Finish(JobStatus::State::Failed, msg); }
 
+    // The Retro Rewind version the bundled game was built from, or "".
+    static std::string GameRetroRewind() {
+        for (const auto& p : Payloads().List())
+            if (p.variant == Variant::RetroRewind) return p.rrVersion;
+        return {};
+    }
+
     static size_t WriteString(void* contents, size_t size, size_t nmemb, void* userp) {
         static_cast<std::string*>(userp)->append(static_cast<char*>(contents), size * nmemb);
         return size * nmemb;
@@ -204,6 +211,7 @@ class UpdateServiceImpl : public UpdateService {
         if (Get(kReleasesApi, body) == 200) latest = NewestRelease(body, kLauncherVersion);
         else if (!testServer) return Fail("Could not reach GitHub");
         if (Disc().HasValidRetroRewind(&latest.rrInstalled)) {
+            latest.rrInstalled = OlderRetroRewind(latest.rrInstalled, GameRetroRewind());
             const std::string rr = NewestRetroRewind();
             if (VersionNewer(rr, latest.rrInstalled)) latest.rrVersion = rr;
         }
@@ -238,13 +246,15 @@ class UpdateServiceImpl : public UpdateService {
         const bool hasRR = Disc().HasValidRetroRewind(&rrInstalled);
         // A tag without a version number ("local checkout") is the owner's test server: always build.
         const bool newCode = VersionNewer(tag, kLauncherVersion) || (!tag.empty() && !VersionNewer(tag, "0"));
-        const bool newRR = hasRR && VersionNewer(rrLatest, rrInstalled);
+        const bool newRR = hasRR && VersionNewer(rrLatest, OlderRetroRewind(rrInstalled, GameRetroRewind()));
         if (!newCode && !newRR) return Fail("The update server has nothing newer yet. Try again in a few minutes.");
         if (hasRR && rrInstalled == "unknown")
             return Fail("Can't tell which Retro Rewind version is on the SD card (RetroRewind6/version.txt).");
 
         // The build: this SD card's game code in, the new launcher out.
-        const std::string request = hasRR ? R"({"rr": true})" : R"({"rr": false})";
+        // The server turns away launchers that don't send their version: before 0.6.1 they could not
+        // replace themselves.
+        const std::string request = json{{"rr", hasRR}, {"launcher", kLauncherVersion}}.dump();
         if (Http(server + "/api/device-jobs", "POST", &request, {"Content-Type: application/json"}, &body) != 201)
             return Fail(ServerError(body, kClosed));
         const json job = json::parse(body, nullptr, false);
@@ -303,56 +313,52 @@ class UpdateServiceImpl : public UpdateService {
             return Fail("The download was damaged. Try again.");
         }
 
-        // Retro Rewind's files to the version the new launcher was built for, from its own CDN.
+        // Retro Rewind's files to the version the new launcher was built for, from its own CDN. All
+        // downloads come before the first change to the SD card's files.
+        const auto fail = [&](const std::string& msg, const std::vector<RetroRewindStep>& steps = {}) {
+            remove(part.c_str());
+            for (const auto& step : steps) remove(ZipPath(step).c_str());
+            Fail(msg);
+        };
         const std::string rrBuilt = Text(done, "rr_version");
-        if (hasRR && !rrBuilt.empty()) {
-            if (VersionNewer(rrInstalled, rrBuilt)) {
-                remove(part.c_str());
-                return Fail("The update server built Retro Rewind " + rrBuilt + ", older than this console's " +
-                            rrInstalled + ". Try again later.");
-            }
-            if (VersionNewer(rrBuilt, rrInstalled)) {
-                std::string feed;
-                Set("Finding Retro Rewind " + rrBuilt, -1.0f);
-                if (Get(kRetroRewindFeed, feed) != 200) return Fail("Could not reach Retro Rewind's update server.");
-                const std::vector<RetroRewindStep> steps = RetroRewindSteps(feed, rrInstalled, rrBuilt);
-                if (steps.empty() || steps.back().version != rrBuilt)
-                    return Fail("Retro Rewind's update feed has no way from " + rrInstalled + " to " + rrBuilt + ".");
-                const std::string dest = paths::RetroRewindRoot() + "/RetroRewind6";
-                for (const auto& step : steps) {
-                    const std::string zip = std::string(kUpdateDir) + "/rr-" + step.version + ".zip";
-                    if (!Download(step.url, zip, "Downloading Retro Rewind " + step.version))
-                        return Fail(m_cancel.load() ? "Cancelled" : "Could not download Retro Rewind " + step.version + ".");
-                    Set("Installing Retro Rewind " + step.version, -1.0f);
-                    std::string error;
-                    const int files = zipx::ExtractInto(zip, "RetroRewind6/", dest, "version.txt", error);
-                    remove(zip.c_str());
-                    if (files < 0) return Fail("Could not install Retro Rewind " + step.version + " (" + error + ").");
-                }
+        if (hasRR && VersionNewer(rrInstalled, rrBuilt) && !rrBuilt.empty())
+            return fail("The update server built Retro Rewind " + rrBuilt + ", older than this console's " + rrInstalled +
+                        ". Try again later.");
+        if (hasRR && VersionNewer(rrBuilt, rrInstalled)) {
+            std::string feed;
+            Set("Finding Retro Rewind " + rrBuilt, -1.0f);
+            if (Get(kRetroRewindFeed, feed) != 200) return fail("Could not reach Retro Rewind's update server.");
+            const std::vector<RetroRewindStep> steps = RetroRewindSteps(feed, rrInstalled, rrBuilt);
+            if (steps.empty() || steps.back().version != rrBuilt)
+                return fail("Retro Rewind's update feed has no way from " + rrInstalled + " to " + rrBuilt + ".");
+            for (const auto& step : steps)
+                if (!Download(step.url, ZipPath(step), "Downloading Retro Rewind " + step.version))
+                    return fail("Could not download Retro Rewind " + step.version + ".", steps);
+            const std::string dest = paths::RetroRewindRoot() + "/RetroRewind6";
+            for (const auto& step : steps) {
+                Set("Installing Retro Rewind " + step.version, -1.0f);
+                std::string error;
+                if (zipx::ExtractInto(ZipPath(step), "RetroRewind6/", dest, "version.txt", error) < 0)
+                    return fail("Could not install Retro Rewind " + step.version + " (" + error + ").", steps);
+                remove(ZipPath(step).c_str());
             }
         }
 
-        // The new launcher replaces this one; the old one stays as .prev until the next update.
+        // The new launcher takes this one's place at the next start (SwapInStagedLauncher in main.cpp).
         Set("Installing", -1.0f);
-        const std::string live = LauncherSelfPath(), prev = std::string(kUpdateDir) + "/mkw-launcher.nro.prev";
-        remove(prev.c_str());
-        struct stat st;
-        const bool hadLive = stat(live.c_str(), &st) == 0;
-        if (hadLive && rename(live.c_str(), prev.c_str()) != 0) {
-            remove(part.c_str());
-            return Fail("Could not replace the launcher (nothing was changed).");
-        }
-        if (rename(part.c_str(), live.c_str()) != 0) {
-            if (hadLive) rename(prev.c_str(), live.c_str());
-            remove(part.c_str());
-            return Fail("Could not replace the launcher (the old one was kept).");
-        }
+        remove(kStagedLauncher);
+        if (rename(part.c_str(), kStagedLauncher) != 0) return fail("Could not save the new launcher. Try again.");
         m_installed = true;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_latest = UpdateInfo{};  // nothing left to offer until the next check
         }
-        Finish(JobStatus::State::Succeeded, "Update installed.");
+        m_cancel.store(false);  // too late to cancel: everything is in place
+        Finish(JobStatus::State::Succeeded, "Update installed. Restarting...");
+    }
+
+    static std::string ZipPath(const RetroRewindStep& step) {
+        return std::string(kUpdateDir) + "/rr-" + step.version + ".zip";
     }
 
     // The server's {"error": ...} text, or `fallback`.

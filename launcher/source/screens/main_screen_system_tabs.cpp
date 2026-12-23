@@ -76,16 +76,16 @@ namespace {
 
 void InstallUpdate(app::App& app) {
     if (!mkw::Updates().StartInstall()) return;
-    PushJob(app, "Updating", "Your game files, saves and settings stay as they are.", []() { return mkw::Updates().Poll(); },
+    PushJob(app, "Updating", "MKW Launcher restarts by itself when it's done. Your game files, saves and settings stay.", []() { return mkw::Updates().Poll(); },
             []() { mkw::Updates().Cancel(); }, [&app](bool ok) {
                 if (!ok) return;
+                if (mkw::Updates().RelaunchIntoNewVersion()) {
+                    app.RequestExit();
+                    return;
+                }
                 app.overlay().ShowModal(ui::Modal{"Update installed",
-                                                  "Restart MKW Launcher to use the new version.",
-                                                  {{"Later", nullptr, false},
-                                                   {"Restart now", [&app]() {
-                                                        if (mkw::Updates().RelaunchIntoNewVersion()) app.RequestExit();
-                                                        else app.Toast("Close MKW Launcher and open it again.", 4.0f);
-                                                    }, true}}});
+                                                  "Close MKW Launcher and open it again to use the new version.",
+                                                  {{"OK", nullptr, true}}});
             });
 }
 

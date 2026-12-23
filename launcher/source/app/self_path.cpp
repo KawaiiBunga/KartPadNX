@@ -1,4 +1,6 @@
+#include <cstdio>
 #include <string>
+#include <sys/stat.h>
 
 #include "mkw/services.h"
 
@@ -20,5 +22,18 @@ void SetLauncherSelfPath(const char* argv0) {
 }
 
 const std::string& LauncherSelfPath() { return SelfPath(); }
+
+bool SwapInStagedLauncher(const std::string& staged, const std::string& live, const std::string& previous) {
+    struct stat st;
+    if (stat(staged.c_str(), &st) != 0) return false;
+    const bool hadLive = stat(live.c_str(), &st) == 0;
+    if (hadLive) {
+        remove(previous.c_str());
+        if (rename(live.c_str(), previous.c_str()) != 0) return false;
+    }
+    if (rename(staged.c_str(), live.c_str()) == 0) return true;
+    if (hadLive) rename(previous.c_str(), live.c_str());
+    return false;
+}
 
 }  // namespace mkw

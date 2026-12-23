@@ -66,6 +66,7 @@ $('own').addEventListener('change', refreshGo);
 
 function show(section) {
   for (const s of ['pick', 'progress', 'done']) $(s).hidden = s !== section;
+  $('update').hidden = section !== 'pick';
 }
 
 function setPhase(text, fraction, detail = '') {
@@ -173,6 +174,93 @@ $('download').addEventListener('click', async () => {
   }
   setTimeout(() => { $('download').disabled = false; }, 5000);
 });
+
+// ---- updating an installed launcher: main.dol and StaticR.rel in, mkw-launcher.nro out ----
+
+const sdStatus = (text, cls = '') => { $('sd-status').className = 'note ' + cls; $('sd-status').textContent = text; };
+
+async function sdFile(root, path) {
+  const parts = path.split('/');
+  const name = parts.pop();
+  let dir = root;
+  for (const p of parts) dir = await dir.getDirectoryHandle(p);
+  return (await dir.getFileHandle(name)).getFile();
+}
+
+async function buildLauncher(dol, rel) {
+  const call = async (path, opts = {}, token = '') => {
+    const res = await fetch(SERVER + path, { ...opts, headers: { ...opts.headers, 'X-Job-Token': token } });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+    return res;
+  };
+  const { id, token } = await (await call('/api/device-jobs', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rr: true, launcher: 'site' }) })).json();
+  sdStatus('Sending your game code…');
+  await call(`/api/jobs/${id}/file/main.dol`, { method: 'PUT', body: dol }, token);
+  await call(`/api/jobs/${id}/file/StaticR.rel`, { method: 'PUT', body: rel }, token);
+  for (let misses = 0; ;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    let s;
+    try {
+      s = await (await call(`/api/jobs/${id}`, {}, token)).json();
+      misses = 0;
+    } catch (e) {
+      if (++misses === 10) throw e;
+      continue;
+    }
+    if (s.state === 'failed') throw new Error(s.error || 'The build failed.');
+    if (s.state === 'done') break;
+    sdStatus(s.state === 'queued' ? `Waiting in line (number ${s.queue_position})…` : 'Building… about a minute.');
+  }
+  sdStatus('Downloading…');
+  return (await call(`/api/jobs/${id}/nro`, {}, token)).blob();
+}
+
+function saveLauncher(nro) {
+  const url = URL.createObjectURL(nro);
+  Object.assign(document.createElement('a'), { href: url, download: 'mkw-launcher.nro' }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  sdStatus('Downloaded mkw-launcher.nro. Copy it into the switch folder on your SD card and replace the old one.', 'good');
+}
+
+async function updateLauncher(getFiles, root) {
+  $('sd').disabled = $('sd-go').disabled = true;
+  try {
+    const nro = await buildLauncher(...await getFiles());
+    if (!root) return saveLauncher(nro);
+    try {
+      const out = await (await (await root.getDirectoryHandle('switch')).getFileHandle('mkw-launcher.nro', { create: true })).createWritable();
+      await out.write(nro);
+      await out.close();
+      sdStatus('Done! The new launcher is on your SD card. Eject it and put it back in your Switch.', 'good');
+    } catch {
+      saveLauncher(nro);   // no permission to write, or the card is locked
+    }
+  } catch (e) {
+    sdStatus(e.name === 'NotFoundError' ? 'MKW Launcher isn\'t on that drive. Pick the SD card itself, not a folder on it.'
+      : `That didn't work: ${e.message}`, 'bad');
+  } finally {
+    $('sd').disabled = false;
+    refreshSdGo();
+  }
+}
+
+function refreshSdGo() { $('sd-go').disabled = !($('dol').files[0] && $('rel').files[0]); }
+for (const id of ['dol', 'rel']) $(id).addEventListener('change', refreshSdGo);
+$('sd-go').addEventListener('click', () => updateLauncher(async () => [$('dol').files[0], $('rel').files[0]]));
+if (window.showDirectoryPicker) {   // Chrome and Edge: read and write the card directly
+  $('sd').hidden = false;
+  $('sd-files').hidden = true;
+  $('sd').addEventListener('click', async () => {
+    let root;
+    try { root = await window.showDirectoryPicker({ mode: 'readwrite' }); } catch (e) {
+      if (e.name !== 'AbortError') $('sd-files').hidden = false;
+      return;
+    }
+    updateLauncher(() => Promise.all([sdFile(root, 'switch/kartpad/data/sys/main.dol'),
+      sdFile(root, 'switch/kartpad/data/files/rel/StaticR.rel')]), root);
+  });
+}
 
 // ---- versions: what the builder uses, and how fresh it is ----
 

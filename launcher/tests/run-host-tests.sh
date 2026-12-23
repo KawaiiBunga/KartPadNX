@@ -52,6 +52,8 @@ run_test payload_test payload_fixture -- -DROMFS_PREFIX='"test_romfs/"' \
 
 run_test release_check_test "" -- "$tests/release_check_test.cpp" "$src/net/release_check.cpp"
 
+run_test staged_launcher_test "" -- "$tests/staged_launcher_test.cpp" "$src/app/self_path.cpp"
+
 zip_fixture() {
   mkdir -p zipx/RetroRewind6/Binaries
   printf 'old code' > zipx/RetroRewind6/Binaries/Code.pul

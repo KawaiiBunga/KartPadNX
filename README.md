@@ -66,6 +66,9 @@ new launcher; new Retro Rewind files come straight from Retro Rewind's own serve
 saves, mods and settings stay. The build server isn't always online: when it's down, the launcher
 says so and nothing changes, and you can still update the old way below.
 
+Launchers older than 0.6.1 can't install updates themselves. Update once with "Already installed? Update
+it" on the site; after that it works from the console.
+
 Without the console updater: build again (on the site or with the PC builder) and copy the new
 files over the old ones. Your saves are kept. The builder always takes the newest Retro Rewind straight
 from Retro Rewind's own update feed, so there's nothing to wait for; only Retro Rewind gets

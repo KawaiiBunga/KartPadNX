@@ -16,7 +16,7 @@ namespace mkw {
 
 inline constexpr const char* kLauncherTitle = "MKW Launcher";
 inline constexpr const char* kLauncherAuthor = "kawaii";
-inline constexpr const char* kLauncherVersion = "0.6.0";  // the KartPadNX release; CMakeLists.txt LAUNCHER_VERSION too
+inline constexpr const char* kLauncherVersion = "0.6.1";  // the KartPadNX release; CMakeLists.txt LAUNCHER_VERSION too
 
 inline constexpr const char* kLauncherNroPath = "sdmc:/switch/mkw-launcher.nro";
 inline constexpr const char* kLauncherDir = "sdmc:/switch/mkw-launcher";
@@ -29,6 +29,14 @@ inline constexpr const char* kGameDataDir = "sdmc:/switch/kartpad/data";
 // The game returns to it.
 void SetLauncherSelfPath(const char* argv0);
 const std::string& LauncherSelfPath();
+
+// An update's downloaded launcher, waiting to replace this one, and the replaced one.
+inline constexpr const char* kStagedLauncher = "sdmc:/switch/mkw-launcher/update/mkw-launcher.nro.new";
+inline constexpr const char* kPreviousLauncher = "sdmc:/switch/mkw-launcher/update/mkw-launcher.nro.prev";
+// Puts `staged` in place of `live` (kept as `previous`). True if it did; on a failure `live` stays.
+// Call it before romfsInit: romfs keeps the launcher's own file open, and the Switch refuses to
+// rename an open file.
+bool SwapInStagedLauncher(const std::string& staged, const std::string& live, const std::string& previous);
 
 enum class Variant : std::uint8_t { Vanilla = 0, RetroRewind = 1 };
 
@@ -73,6 +81,7 @@ struct PayloadInfo {
     bool bundled = false;      // present in romfs
     bool unpacked = false;     // kGamesDir copy exists and matches the bundled SHA-256
     std::string buildStamp;    // "KARTPAD-BUILD 2026-..."
+    std::string rrVersion;     // the Retro Rewind it was built from; "" for vanilla and builds before 0.6.1
     std::uint64_t rawSize = 0;
 };
 
@@ -96,10 +105,10 @@ public:
 // main.dol and StaticR.rel, and Retro Rewind's own update zips bring RetroRewind6 to the version it
 // was built for. The game files, saves and settings stay.
 struct UpdateInfo {
-    bool available = false;  // a newer release, or a newer Retro Rewind than the SD card's
+    bool available = false;  // a newer release, or a newer Retro Rewind than the game or the SD card has
     std::string version;     // the newest release's tag, when newer than kLauncherVersion
-    std::string rrVersion;   // the newest Retro Rewind, when newer than the SD card's RetroRewind6
-    std::string rrInstalled; // the SD card's Retro Rewind version, or ""
+    std::string rrVersion;   // the newest Retro Rewind, when newer than rrInstalled
+    std::string rrInstalled; // the older of the SD card's RetroRewind6 and the bundled game's, or ""
     std::string notes;       // what's new: every newer release's notes, newest first (PlainNotes text)
 };
 
@@ -107,7 +116,7 @@ class UpdateService {
 public:
     virtual bool StartCheck() = 0;
     virtual bool StartInstall() = 0;  // build on the update server, download, install; Poll() reports it
-    virtual bool RelaunchIntoNewVersion() = 0;  // after an install: load the new NRO when the app exits
+    virtual bool RelaunchIntoNewVersion() = 0;  // after an install: start again when the app exits (main.cpp swaps the NRO)
     virtual JobStatus Poll() = 0;
     virtual UpdateInfo Latest() = 0;
     virtual void Cancel() = 0;
@@ -121,6 +130,9 @@ public:
 UpdateInfo NewestRelease(const std::string& releasesJson, const char* current);
 // Release notes (GitHub markdown) as plain text: no #, **, ` or link targets.
 std::string PlainNotes(const std::string& markdown);
+// The older of the SD card's RetroRewind6 and the version the bundled game was built from ("" = not
+// known): the game only gets online when both are current.
+std::string OlderRetroRewind(const std::string& files, const std::string& game);
 // a > b by their dotted numbers; a tag without numbers is never newer.
 bool VersionNewer(const std::string& a, const std::string& b);
 // The update server from the builder-url branch's server.txt: "https://host[:port]", or "" when

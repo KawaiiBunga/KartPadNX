@@ -191,8 +191,11 @@ def device_jobs(tmp, fake):
             break
         except OSError:
             time.sleep(0.2)
-    code, job = call(base, 'POST', '/api/device-jobs', body={'rr': True})
+    code, job = call(base, 'POST', '/api/device-jobs', body={'rr': True, 'launcher': '0.6.1'})
     check(code == 201 and job['files'] == ['StaticR.rel', 'main.dol'], 'device job created')
+    code, r = call(base, 'POST', '/api/device-jobs', body={'rr': True})
+    check(code == 409 and r['error'] == build_server.OLD_LAUNCHER and 'id' not in r,
+          'a launcher before 0.6.1 is told to update by hand')
     jid, tok = job['id'], job['token']
     code, _ = call(base, 'PUT', f'/api/jobs/{jid}/file/boot.bin', tok, data=b'x')
     check(code == 409, 'only main.dol and StaticR.rel accepted')
@@ -216,7 +219,7 @@ def device_jobs(tmp, fake):
     code, raw = call(base, 'GET', f'/api/jobs/{jid}/nro', tok)
     check(code == 200 and raw == want, 'NRO download')
     check(not (tmp / 'work2/jobs' / jid / 'code').exists(), 'uploaded code files deleted after the build')
-    code, job2 = call(base, 'POST', '/api/device-jobs', body={'rr': False})
+    code, job2 = call(base, 'POST', '/api/device-jobs', body={'rr': False, 'launcher': '0.6.1'})
     code, r = call(base, 'PUT', f'/api/jobs/{job2["id"]}/file/main.dol', job2['token'], data=b'other game')
     code2, s2 = call(base, 'GET', f'/api/jobs/{job2["id"]}', job2['token'])
     check(code == 400 and 'RMCP01' in r['error'] and s2['state'] == 'failed', 'another game version refused')

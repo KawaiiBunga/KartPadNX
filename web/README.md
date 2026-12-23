@@ -73,13 +73,19 @@ The launcher's **Settings > Update** uses the same server. It reads the tunnel a
 `server.txt` on the `builder-url` branch (through GitHub's API, so the address can change on every
 start), checks `/api/status`, then:
 
-1. `POST /api/device-jobs` with `{"rr": true|false}` gets a job id and token.
+1. `POST /api/device-jobs` with `{"rr": true|false, "launcher": "<its version>"}` gets a job id and
+   token. Launchers before 0.6.1 send no version and are told to update by hand once: they can't
+   replace themselves.
 2. `PUT /api/jobs/<id>/file/main.dol` and `.../StaticR.rel` (16 MiB cap each; a wrong hash fails
    the job at once). The pipeline runs with `--nro-only` on just those two files: with the shared
    cache that's a minute, and the files are deleted when the build ends.
 3. The launcher polls the job, then `GET /api/jobs/<id>/nro` (size and SHA-256 are in the job
-   status, and the launcher checks both) and swaps in the new launcher, keeping the old one as
-   `switch/mkw-launcher/update/mkw-launcher.nro.prev` until the next update.
+   status, and the launcher checks both), saves it as `switch/mkw-launcher/update/mkw-launcher.nro.new`
+   and restarts. The swap happens at the start, before the launcher opens its own file (the Switch
+   won't rename an open file); the old one stays as `mkw-launcher.nro.prev` until the next update.
+
+The site's "Already installed? Update it" uses the same API with the two files from the SD card in a
+PC; Chrome and Edge write the new launcher straight to the card.
 
 New Retro Rewind files never come from this server: the launcher downloads Retro Rewind's own
 update zips from `cdn.update.rwfc.net`. A new release on GitHub is picked up by the release

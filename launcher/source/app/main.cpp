@@ -5,6 +5,7 @@
 // PayloadService::LaunchGame) and returns from main so the loader starts the game.
 
 #include <cstdio>
+#include <string>
 
 #include <switch.h>
 
@@ -13,6 +14,12 @@
 
 int main(int argc, char** argv) {
     if (argc > 0) mkw::SetLauncherSelfPath(argv[0]);
+
+    // An update downloaded last time: put it in place, then start it.
+    const std::string self = mkw::LauncherSelfPath();
+    if (mkw::SwapInStagedLauncher(mkw::kStagedLauncher, self, mkw::kPreviousLauncher) && envHasNextLoad() &&
+        R_SUCCEEDED(envSetNextLoad(self.c_str(), ("\"" + self + "\"").c_str())))
+        return 0;
 
     if (R_FAILED(romfsInit())) {
         std::fprintf(stderr, "[launcher] romfsInit failed\n");
