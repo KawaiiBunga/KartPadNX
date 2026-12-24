@@ -44,7 +44,7 @@ GROUPS = [
                      'runtime/src/ppc_helpers.cpp']),
     ('runtime-os', ['runtime/src/hle/os/*', 'runtime/include/os_host_thread.h', 'runtime/src/fiber_manager.cpp',
                     'runtime/include/guest_interrupt_context.h']),
-    ('runtime-storage', ['runtime/src/hle/storage/*', 'runtime/include/hle/dvd_contract.h',
+    ('runtime-storage', ['runtime/src/hle/storage/*', 'runtime/src/hle/sc.cpp', 'runtime/include/hle/dvd_contract.h',
                          'runtime/include/nand_path.h', 'runtime/src/system_bridge.cpp',
                          'runtime/include/wii_es_crypto.h']),
     ('runtime-audio', ['runtime/src/hle/audio/*', 'runtime/*/audio_backend.*', 'runtime/src/music_attenuation.cpp']),

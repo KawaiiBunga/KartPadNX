@@ -123,6 +123,16 @@ void MainScreen::BuildSettings(app::App& app) {
     y += gap;
     Track(Add<ui::ToggleRow>(Rect{right, y, w, h}, "Back up save before playing", &s.backupBeforeLaunch, dirty));
     y += gap;
+    Track(Add<ui::ListRow>(Rect{right, y, w, h}, "Game language",
+                           [&s]() {
+                               static const char* const names[] = {"English", "German", "French", "Spanish", "Italian"};
+                               return std::string(names[s.gameLanguage - 1]);
+                           },
+                           [this, &s]() {
+                               s.gameLanguage = s.gameLanguage % 5 + 1;
+                               settingsDirty_ = true;
+                           }));
+    y += gap;
     Track(Add<ui::ListRow>(Rect{right, y, w, h}, "Launcher colour",
                            [&s]() { return std::string(ui::AccentName(ui::AccentFromIndex(s.accent))); }, [this, &s]() {
                                s.accent = (s.accent + 1) % ui::kAccentCount;

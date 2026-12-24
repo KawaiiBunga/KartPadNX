@@ -514,6 +514,8 @@ public:
         GetBool(t, "audio", "mix_worker", s.mixWorker);
         GetBool(t, "video", "show_fps", s.showFps);
         GetBool(t, "video", "widescreen", s.widescreen);
+        std::string language;
+        if (t.Get("video", "language", language)) s.gameLanguage = std::clamp(std::atoi(language.c_str()), 1, 5);
 
         if (upgrading) s.knownMods = ListMods();
         if (PickUpNewMods(s) || upgrading) Save(s);
@@ -578,6 +580,7 @@ public:
         t.Set("audio", "mix_worker", s.mixWorker ? "true" : "false");
         t.Set("video", "show_fps", s.showFps ? "true" : "false");
         t.Set("video", "widescreen", s.widescreen ? "true" : "false");
+        t.Set("video", "language", std::to_string(s.gameLanguage));
         std::ostringstream out;
         for (const auto& line : t.lines) out << line << '\n';
         const bool gameOk = WriteAtomically(kGameConfig, out.str());
