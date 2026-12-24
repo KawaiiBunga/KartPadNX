@@ -8728,7 +8728,7 @@ diff --git a/runtime/include/perf_diag.h b/runtime/include/perf_diag.h
 diff --git a/runtime/include/runtime_config.h b/runtime/include/runtime_config.h
 --- a/runtime/include/runtime_config.h
 +++ b/runtime/include/runtime_config.h
-@@ -1,940 +1,956 @@
+@@ -1,940 +1,957 @@
 -#pragma once
 -
 -#include <algorithm>
@@ -10160,6 +10160,7 @@ diff --git a/runtime/include/runtime_config.h b/runtime/include/runtime_config.h
 +        }
 +        lines.push_back(std::move(line));
 +    }
++    input.close();
 +
 +    const std::string normalizedSection = Trim(section);
 +    const std::string normalizedKey = Trim(key);
