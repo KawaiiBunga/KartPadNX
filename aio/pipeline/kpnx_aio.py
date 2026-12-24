@@ -54,7 +54,7 @@ EXE = '.exe' if IS_WIN else ''
 USER_AGENT = 'KartPadNX-Builder/1.0'
 EXPECT_DOL = '80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05'
 EXPECT_REL = '16d9d146112541fefea701ecb5bc1a496f9d50e4a752fbb5b6778e7c6399f67d'
-BASE_FUNCTION_COUNT = 29064  # 29065 until 0x8051AF84 (setMultiFrame) became a native override (mp_60fps)
+BASE_FUNCTION_COUNT = 29063  # 29065 until 0x8051AF84 (setMultiFrame) became a native override (mp_60fps)
 ENTRY = '0x800060A4'
 TRANSFORM_PASSES = ('inject-scene-register-boundary', 'inject-archive-wait-checkpoint',
                     'inject-archive-call-boundary', 'fix-rr-menu-model-flow', 'inject-globe-scene-boundary',
