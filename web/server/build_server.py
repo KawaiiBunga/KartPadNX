@@ -20,7 +20,8 @@ that https URL in web/site/config.js. web/README.md has the whole setup.
   release it started with. --pipeline builds from this checkout instead (development).
 - --warm-disc: rebuild with the owner's disc whenever Retro Rewind's feed or the release changes,
   so players' builds afterwards are cache hits.
-- Uploads are deleted as soon as their build ends; results after RESULT_HOURS.
+- Uploads are deleted as soon as their build ends; results after RESULT_HOURS. Files that finished
+  builds have in common are stored once (share_files).
 - The launcher's on-console update (device jobs): the console sends main.dol and StaticR.rel from
   its SD card, the only part of the disc a launcher-only (--nro-only) build reads, and downloads
   the new mkw-launcher.nro. Its game files stay on the SD card; Retro Rewind's own update zips
@@ -30,6 +31,7 @@ that https URL in web/site/config.js. web/README.md has the whole setup.
 """
 import argparse
 import collections
+import filecmp
 import hashlib
 import json
 import os
@@ -300,6 +302,25 @@ def run_build(job):
     job['out'] = out
 
 
+def share_files(job):
+    """Players' builds hold the same game and Retro Rewind files: hard-links the ones an earlier finished
+    build also has (compared byte for byte), so each build after the first takes megabytes, not 5 GB."""
+    # shortcut: NTFS allows 1023 links per file; past ~1,000 builds a day the rest keep their own copies.
+    with LOCK:
+        others = [j['out'] for j in JOBS.values() if j is not job and j['state'] == 'done'][::-1]
+    link = job['dir'] / 'link'
+    for file in [p for p in job['out'].rglob('*') if p.is_file()]:
+        for other in others:
+            twin = other / file.relative_to(job['out'])
+            try:
+                if filecmp.cmp(twin, file, shallow=False):
+                    os.link(twin, link)
+                    os.replace(link, file)
+                    break
+            except OSError:   # not in that build, or it just expired
+                link.unlink(missing_ok=True)
+
+
 def file_sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -325,6 +346,8 @@ def worker():
         finally:
             job['touched'] = time.time()
             drop_upload(job)
+        if job['state'] == 'done':
+            threading.Thread(target=share_files, args=(job,), daemon=True).start()   # nobody waits for it
 
 
 def janitor():
@@ -446,8 +469,8 @@ class Handler(BaseHTTPRequestHandler):
             shutil.copyfileobj(f, self.wfile, 1 << 20)
 
     def send_zip(self, root):
-        """Streams `root` as a zip: stored (the game files don't compress), Zip64, built on the fly
-        so a finished build costs no second copy on disk."""
+        """Streams `root` as a zip: compressed (saves only ~7%, the game files already are), Zip64, built on
+        the fly so a finished build costs no second copy on disk."""
         class Stream:   # unseekable: zipfile then writes data descriptors after each file
             def __init__(self, w):
                 self.w = w
@@ -465,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Disposition', 'attachment; filename="KartPadNX-SD-card.zip"')
         self.send_header('Connection', 'close')
         self.end_headers()
-        with zipfile.ZipFile(Stream(self.wfile), 'w', zipfile.ZIP_STORED, allowZip64=True) as z:
+        with zipfile.ZipFile(Stream(self.wfile), 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as z:
             for file in sorted(p for p in root.rglob('*') if p.is_file()):
                 z.write(file, file.relative_to(root).as_posix())
 

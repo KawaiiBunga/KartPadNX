@@ -155,6 +155,7 @@ extern "C" {
 // Result of socketInitializeDefault(); 0xFFFFFFFF = never called (base profile).
 uint32_t kartpad_socket_init_rc = 0xFFFFFFFFu;
 }
+NifmRequest g_internetRequest;
 
 bool InitServices() {
   Result rc;
@@ -168,6 +169,12 @@ bool InitServices() {
   if (R_FAILED(rc)) {
     std::printf("[kartpad] socketInitializeDefault failed: 0x%x\n", rc);
   }
+  // Ask for internet for as long as the game runs, as every Switch game does: without a request the console
+  // counts it as offline and may switch Wi-Fi off in the middle of a session (as driftdroid found).
+  if (R_FAILED(rc = nifmInitialize(NifmServiceType_User)) || R_FAILED(rc = nifmCreateRequest(&g_internetRequest, true)) ||
+      R_FAILED(rc = nifmRequestSubmit(&g_internetRequest))) {
+    std::printf("[kartpad] internet request failed: 0x%x\n", rc);
+  }
 #endif
   // sdmc is auto-mounted by libnx's fs-dev; nothing to do for sdmc:/ paths.
   return true;
@@ -175,6 +182,8 @@ bool InitServices() {
 
 void ShutdownServices() { 
 #if defined(MKW_PROFILE_RETRO_REWIND) || defined(MKW_ENABLE_RETRO_WFC)
+  nifmRequestClose(&g_internetRequest);
+  nifmExit();
   socketExit(); 
 #endif
   romfsExit(); 

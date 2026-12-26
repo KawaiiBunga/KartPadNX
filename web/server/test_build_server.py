@@ -7,6 +7,7 @@ against a fake pipeline. No disc or real build needed.
 import concurrent.futures
 import io
 import json
+import os
 import socket
 import zipfile
 import subprocess
@@ -155,6 +156,8 @@ def main():
                                                        'switch/mkw-launcher.nro']
               and z.read('switch/mkw-launcher.nro') == b'NRO0' + data[:16] and z.testzip() is None,
               'download is the whole SD card folder as a valid zip')
+        boot = z.getinfo('switch/kartpad/data/sys/boot.bin')
+        check(boot.compress_size < boot.file_size, 'and compressed')
         code, _ = call(base, 'GET', t['url'])
         check(code == 404, 'a download link works only once')
         check(not (tmp / 'work/jobs' / jid / 'upload.iso').exists(), 'upload deleted after the build')
@@ -223,6 +226,29 @@ def device_jobs(tmp, fake):
     code, r = call(base, 'PUT', f'/api/jobs/{job2["id"]}/file/main.dol', job2['token'], data=b'other game')
     code2, s2 = call(base, 'GET', f'/api/jobs/{job2["id"]}', job2['token'])
     check(code == 400 and 'RMCP01' in r['error'] and s2['state'] == 'failed', 'another game version refused')
+    shared_files()
+
+
+def shared_files():
+    """Builds store the files they have in common once, and stay whole when the other one is deleted."""
+    def build(**files):
+        j = build_server.new_job('x.iso', 1, True)
+        j.update(state='done', out=j['dir'] / 'out')
+        (j['out'] / 'sub').mkdir(parents=True)
+        for name, text in files.items():
+            (j['out'] / 'sub' / name).write_text(text)
+        build_server.share_files(j)
+        return j
+
+    old = build(same='game file', changed='mod A')
+    new = build(same='game file', changed='mod B', added='x')
+    one = lambda name: os.path.samefile(old['out'] / 'sub' / name, new['out'] / 'sub' / name)
+    check(one('same') and not one('changed'), 'two builds store the same file once, a different one twice')
+    build_server.shutil.rmtree(old['dir'])
+    text = lambda j: {p.name: p.read_text() for p in j['out'].rglob('*') if p.is_file()}
+    check(text(new) == {'same': 'game file', 'changed': 'mod B', 'added': 'x'}, 'deleting one build leaves the other whole')
+    check(text(build(same='game file', changed='mod A')) == {'same': 'game file', 'changed': 'mod A'},
+          'a build that just expired is skipped')
 
 
 if __name__ == '__main__':

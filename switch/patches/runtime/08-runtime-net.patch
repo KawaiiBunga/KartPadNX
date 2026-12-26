@@ -1,7 +1,7 @@
 diff --git a/runtime/src/hle/net/network_core.cpp b/runtime/src/hle/net/network_core.cpp
 --- a/runtime/src/hle/net/network_core.cpp
 +++ b/runtime/src/hle/net/network_core.cpp
-@@ -1,751 +1,808 @@
+@@ -1,751 +1,928 @@
 -#include "network_internal.h"
 -
 -#include "console_identity.h"
@@ -902,6 +902,7 @@ diff --git a/runtime/src/hle/net/network_core.cpp b/runtime/src/hle/net/network_
 +
 +std::array<WiiSocket, kWiiSocketMax> g_sockets;
 +int32_t g_lastSocketError = 0;
++uint32_t g_webLoginAddress = 0;
 +static uint64_t g_nextSocketGeneration = 1;
 +
 +static uint64_t NextSocketGeneration() {
@@ -1123,10 +1124,6 @@ diff --git a/runtime/src/hle/net/network_core.cpp b/runtime/src/hle/net/network_
 +}
 +
 +bool WaitForReadable(NativeSocket socket, int timeoutMs) {
-+    if (timeoutMs <= 0) {
-+        return false;
-+    }
-+
 +    pollfd pfd{};
 +    pfd.fd = socket;
 +    pfd.events = POLLRDNORM;
@@ -1372,6 +1369,129 @@ diff --git a/runtime/src/hle/net/network_core.cpp b/runtime/src/hle/net/network_
 +                                   descriptor.socketGeneration);
 +}
 +
++static int ConnectNative(NativeSocket native, const sockaddr_in& peer) {
++    // The game sends its requests in small pieces; each would wait for the server to confirm the one before
++    // (from driftdroid).
++    const int on = 1;
++    setsockopt(native, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
++    return connect(native, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
++}
++
++int ConnectWiiSocket(WiiSocket& socket, const sockaddr_in& peer) {
++    // What going online needs, not the pages Retro Rewind shows (another host): the login waits while they load.
++    const uint16_t port = ntohs(peer.sin_port);
++    const bool needed = port == 29900 || port == 29901 || port == 28910 ||
++                        ntohl(peer.sin_addr.s_addr) == g_webLoginAddress;
++    // Only the first connect() on a socket: the SDK may call it again to see whether it is done.
++    if (needed && socket.type == SOCK_STREAM && socket.peerAddr.sin_port == 0) {
++        socket.quietSince = std::chrono::steady_clock::now();
++        socket.retryUntil = socket.quietSince + std::chrono::seconds(20);
++    }
++    socket.peerAddr = peer;
++    return ConnectNative(socket.native, peer);
++}
++
++// While Retro WFC's servers restart or are overloaded they refuse new connections, or take them and hang up, or say
++// nothing at all. The game gives up at the first one (61010 login, 91010 player search, 85020 room list, 20100 web
++// login), though the next one usually works. So until the server has answered, connect again, once a second.
++// True while the game should see a connection that is still being made.
++bool StillConnecting(WiiSocket& socket) {
++    using Clock = std::chrono::steady_clock;
++    if (socket.retryUntil == Clock::time_point{}) {
++        return false;
++    }
++    const auto now = Clock::now();
++    const unsigned port = ntohs(socket.peerAddr.sin_port);
++    if (socket.retryAt == Clock::time_point{}) {
++        const bool open = ProbeConnectSettled(socket.native, 0) != 0;
++        const int32_t failure = open ? ClassifySettledConnect(socket.native) : 0;
++        char first;
++        const auto got = open && failure == 0 ? recv(socket.native, &first, 1, MSG_PEEK) : 0;
++        const bool quiet = !open || (got < 0 && IsWouldBlockError(NativeLastError()));
++        // The login server greets at once, the others answer a request. Each new connection gets more time, in case
++        // the server is only slow.
++        const bool silent = quiet && (!open || port == 29900 || !socket.unanswered.empty()) && now < socket.retryUntil &&
++                            now - socket.quietSince > std::chrono::seconds(5) * (socket.retries + 1);
++        if (!open && !silent) {
++            return socket.reconnecting && now < socket.retryUntil;
++        }
++        if (got > 0 || (quiet && !silent)) {
++            if (socket.reconnecting) {
++                socket.reconnecting = false;
++                NetFail("port %u: connected on try %d", port, socket.retries + 1);
++                if (!socket.unanswered.empty()) {
++                    send(socket.native, reinterpret_cast<const char*>(socket.unanswered.data()),
++                         static_cast<int>(socket.unanswered.size()), 0);
++                    NoteSent(socket, nullptr, 0);
++                }
++            }
++            if (got > 0) {
++                socket.retryUntil = {};
++            }
++            return false;
++        }
++        if (now >= socket.retryUntil) {
++            NetFail("port %u: gave up after try %d", port, socket.retries + 1);
++            socket.retryUntil = {};
++            return false;
++        }
++        if (++socket.retries == 1) {
++            NetFail("port %u: the server %s (wii=%d), trying again", port,
++                    !open ? "can't be reached" : silent ? "says nothing" : failure == 0 ? "hung up" : "refused the connection",
++                    failure);
++        }
++        socket.retryAt = silent ? now : now + std::chrono::seconds(1);
++        return true;
++    }
++    if (now < socket.retryAt) {
++        return true;
++    }
++    const NativeSocket native = ::socket(socket.af, socket.type, socket.protocol);
++    if (native == kInvalidSocket) {
++        return true;
++    }
++    SetNonBlocking(native, true);
++    ConnectNative(native, socket.peerAddr);
++    CloseNativeSocket(socket.native);
++    socket.native = native;
++    socket.retryAt = {};
++    socket.quietSince = now;
++    socket.reconnecting = true;
++    return true;
++}
++
++void NoteSent(WiiSocket& socket, const uint8_t* data, size_t size) {
++    if (socket.retryUntil == std::chrono::steady_clock::time_point{}) {
++        return;
++    }
++    socket.unanswered.insert(socket.unanswered.end(), data, data + size);
++    socket.quietSince = std::chrono::steady_clock::now();
++    // A login, a search, a list request or a web login (it only asks for a new token) may reach the server twice.
++    // Anything else it may have carried out before the connection broke, like a message to another player.
++    const uint16_t port = ntohs(socket.peerAddr.sin_port);
++    const std::string_view sent(reinterpret_cast<const char*>(socket.unanswered.data()), socket.unanswered.size());
++    const bool listRequest = port == 28910 && sent.size() > 2 && sent[2] == 0;
++    if (port != 29900 && port != 29901 && !listRequest && !sent.starts_with("POST /ac ")) {
++        socket.retryUntil = {};
++    }
++}
++
++int ProbePoll(std::vector<NetworkPollContract::CopiedDescriptor>& descriptors) {
++    int result = NetworkPollContract::ProbeNow(descriptors, CopiedPollSocketIsStillValid);
++    for (NetworkPollContract::CopiedDescriptor& descriptor : descriptors) {
++        if (!CopiedPollSocketIsStillValid(descriptor)) {
++            continue;
++        }
++        WiiSocket& socket = g_sockets[descriptor.wiiFd];
++        if (StillConnecting(socket) && descriptor.revents != 0) {
++            descriptor.revents = 0;
++            --result;
++        }
++        descriptor.nativeFd = socket.native;
++    }
++    return result;
++}
++
 +bool ValidatePollRequest(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen,
 +                         uint32_t& descriptorCount) {
 +    descriptorCount = outLen / 12u;
@@ -1580,15 +1700,73 @@ diff --git a/runtime/src/hle/net/network_deferred.cpp b/runtime/src/hle/net/netw
      std::string node;
      std::string service;
      bool hasHints = false;
-@@ -136,6 +139,7 @@
+@@ -122,12 +125,26 @@
+     std::optional<int32_t> initialResult;
+ };
+ 
++struct DeferredReceiveWork {
++    DeferredNetworkRoute route{};
++    NetworkPollContract::Timeout timeout{};
++    uint32_t wiiFd = 0;
++    NativeSocket nativeFd = kInvalidSocket;
++    uint64_t socketGeneration = 0;
++    uint32_t flags = 0;
++    IoVector out{};
++    IoVector from{};
++    std::optional<int32_t> initialResult;
++};
++
+ using DeferredDnsPreparation =
+     NetworkDeferredContract::Preparation<DeferredDnsWork>;
+ using DeferredPollPreparation =
+     NetworkDeferredContract::Preparation<DeferredPollWork>;
+ using DeferredConnectPreparation =
+     NetworkDeferredContract::Preparation<DeferredConnectWork>;
++using DeferredReceivePreparation =
++    NetworkDeferredContract::Preparation<DeferredReceiveWork>;
+ 
+ struct DeferredNetworkStore {
+     std::mutex completedMutex;
+@@ -136,6 +153,8 @@
      // thread, so unlike DNS worker completions they need no cross-thread lock.
      std::vector<DeferredPollWork> pendingPolls;
      std::vector<DeferredConnectWork> pendingConnects;
++    std::vector<DeferredReceiveWork> pendingReceives;
 +    std::unordered_map<uint64_t, std::unique_ptr<std::thread>> pendingDnsWorkers;
      std::mutex resultMutex;
      std::unordered_map<uint64_t, int32_t> syncResults;
      std::mutex schedulerThreadMutex;
-@@ -269,6 +273,9 @@
+@@ -164,6 +183,14 @@
+     }
+ }
+ 
++void AbortPendingDeferredReceives(uint32_t wiiFd, int32_t result) {
++    for (DeferredReceiveWork& work : GetDeferredNetworkStore().pendingReceives) {
++        if (work.wiiFd == wiiFd && !work.initialResult) {
++            work.initialResult = result;
++        }
++    }
++}
++
+ static void NoteDeferredNetworkSchedulerThread(const char* operation) {
+     DeferredNetworkStore& store = GetDeferredNetworkStore();
+     const std::thread::id current = std::this_thread::get_id();
+@@ -235,7 +262,13 @@
+     addrinfo* nativeResults = nullptr;
+     const char* node = completion.work.node.empty() ? nullptr : completion.work.node.c_str();
+     const char* service = completion.work.service.empty() ? nullptr : completion.work.service.c_str();
+-    const int gai = getaddrinfo(node, service, hintPtr, &nativeResults);
++    int gai = getaddrinfo(node, service, hintPtr, &nativeResults);
++    // One lookup lost on the way (weak Wi-Fi) ended the login: ask again for a few seconds first.
++    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    while (gai != 0 && gai != EAI_NONAME && std::chrono::steady_clock::now() < giveUp) {
++        std::this_thread::sleep_for(std::chrono::seconds(1));
++        gai = getaddrinfo(node, service, hintPtr, &nativeResults);
++    }
+     if (gai != 0 || !nativeResults) {
+         completion.result = DeferredDnsFailureResult(completion.work.kind);
+         if (nativeResults) {
+@@ -269,6 +302,9 @@
  }
  
  static bool LaunchDeferredDns(DeferredDnsWork work) {
@@ -1598,7 +1776,7 @@ diff --git a/runtime/src/hle/net/network_deferred.cpp b/runtime/src/hle/net/netw
      std::unique_ptr<std::thread> worker;
      try {
          worker = std::make_unique<std::thread>([work = std::move(work)]() mutable {
-@@ -301,24 +308,8 @@
+@@ -301,24 +337,8 @@
          return false;
      }
  
@@ -1625,7 +1803,249 @@ diff --git a/runtime/src/hle/net/network_deferred.cpp b/runtime/src/hle/net/netw
      return true;
  }
  
-@@ -957,17 +948,39 @@
+@@ -457,6 +477,44 @@
+     return DeferredConnectPreparation::Ready(std::move(work), -SO_EINVAL);
+ }
+ 
++// A console's blocking receive sleeps until data arrives or the connection ends. This used to give up
++// after 250 ms, so a slow answer from the login server failed the login (20100). The limit only
++// catches a server that went silent without closing; it matches the SSL receive timeout.
++constexpr int64_t kBlockingReceiveTimeoutMilliseconds = 15000;
++
++static DeferredReceivePreparation PrepareDeferredReceive(
++    uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
++    // Anything malformed goes to the direct path, which rejects it.
++    if (!numIn || !numOut || !vectorPtr ||
++        !Memory::Contains(vectorPtr, (static_cast<size_t>(numIn) + numOut) * 8u)) {
++        return DeferredReceivePreparation::NotApplicable();
++    }
++    const IoVector request = RuntimeHle::ReadIoVector(vectorPtr, 0);
++    const uint32_t wiiFd = Memory::Read32(request.address);
++    const uint32_t flags = Memory::Read32(request.address + 4u);
++    const WiiSocket* socket = GetWiiSocket(wiiFd);
++    const IoVector out = RuntimeHle::ReadIoVector(vectorPtr, numIn);
++    if (!socket || socket->type != SOCK_STREAM || socket->nonblocking || (flags & 0x04u) || !out.size) {
++        return DeferredReceivePreparation::NotApplicable();
++    }
++
++    DeferredReceiveWork work{};
++    work.wiiFd = wiiFd;
++    work.socketGeneration = socket->generation;
++    work.flags = flags;
++    work.out = out;
++    if (numOut > 1) {
++        work.from = RuntimeHle::ReadIoVector(vectorPtr, numIn + 1u);
++    }
++    const int32_t result = ReceiveNow(wiiFd, flags, work.out, work.from);
++    if (result != -SO_EAGAIN) {
++        return DeferredReceivePreparation::Error(result);
++    }
++    work.nativeFd = socket->native;  // only now: the receive may have connected again
++    work.timeout = NetworkPollContract::Timeout::FromMilliseconds(kBlockingReceiveTimeoutMilliseconds);
++    return DeferredReceivePreparation::Ready(std::move(work), -SO_EAGAIN);
++}
++
+ static DeferredDnsPreparation PrepareDeferredGetAddrInfo(
+     uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
+     if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
+@@ -526,6 +584,10 @@
+         return -SO_EINVAL;
+     }
+ 
++    if (!completion.addresses.empty() && StartsWith(Lower(completion.work.node), "nas")) {
++        g_webLoginAddress = completion.addresses.front().ipv4Address;
++    }
++
+     if (completion.work.kind == DeferredDnsKind::InetAton) {
+         if (completion.addresses.empty()) {
+             return 0;
+@@ -696,8 +758,8 @@
+     if (!DeferredConnectSocketIsStillValid(work)) {
+         work.initialResult = -SO_EBADF;
+     } else {
+-        const int ret = connect(work.nativeFd, reinterpret_cast<sockaddr*>(&work.peerAddress),
+-                                sizeof(work.peerAddress));
++        WiiSocket& socket = g_sockets[work.wiiFd];
++        const int ret = ConnectWiiSocket(socket, work.peerAddress);
+         if (ret == 0) {
+             work.initialResult = 0;
+         } else {
+@@ -708,7 +770,11 @@
+                 // Socket.cpp:356-359): the SDK detects a completed blocking
+                 // connect by re-issuing connect() on it, so reporting EISCONN
+                 // as an error aborted session setup.
+-                work.initialResult = translated == -SO_EISCONN ? 0 : translated;
++                if (translated == -SO_EISCONN) {
++                    work.initialResult = 0;
++                } else if (!StillConnecting(socket)) {
++                    work.initialResult = translated;
++                }
+             }
+         }
+     }
+@@ -716,6 +782,11 @@
+     return true;
+ }
+ 
++static bool InstallDeferredReceive(DeferredReceiveWork work) {
++    GetDeferredNetworkStore().pendingReceives.push_back(std::move(work));
++    return true;
++}
++
+ static auto SyncRoute(uint32_t waitQueue) {
+     return [waitQueue](DeferredNetworkRoute& route) {
+         return InitializeDeferredSyncRoute(route, waitQueue);
+@@ -783,6 +854,25 @@
+                          initializeRoute, InstallDeferredDns);
+ }
+ 
++template <typename InitializeRoute>
++static DeferredStartOutcome StartDeferredIoctlv(
++    uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr,
++    InitializeRoute initializeRoute) {
++    if (IsIpTopCommand(fd, cmd, IOCTLV_SO_RECVFROM)) {
++        return RunDeferredEntry(-SO_EINVAL, -SO_EINVAL, [&] {
++            return StartDeferred(PrepareDeferredReceive(numIn, numOut, vectorPtr),
++                                 initializeRoute, InstallDeferredReceive);
++        });
++    }
++    if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
++        return DeferredStartOutcome::NotApplicable();
++    }
++    return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
++        return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
++                             initializeRoute, InstallDeferredDns);
++    });
++}
++
+ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlSync(
+     uint32_t fd, uint32_t cmd, uint32_t inBuf, uint32_t inLen,
+     uint32_t outBuf, uint32_t outLen, uint32_t waitQueue) {
+@@ -799,13 +889,7 @@
+ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvSync(
+     uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut,
+     uint32_t vectorPtr, uint32_t waitQueue) {
+-    if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
+-        return DeferredStartOutcome::NotApplicable();
+-    }
+-    return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
+-        return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
+-                             SyncRoute(waitQueue), InstallDeferredDns);
+-    });
++    return StartDeferredIoctlv(fd, cmd, numIn, numOut, vectorPtr, SyncRoute(waitQueue));
+ }
+ 
+ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlAsync(
+@@ -824,13 +908,7 @@
+ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvAsync(
+     uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut,
+     uint32_t vectorPtr, uint32_t callback, uint32_t callbackArg) {
+-    if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
+-        return DeferredStartOutcome::NotApplicable();
+-    }
+-    return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
+-        return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
+-                             AsyncRoute(callback, callbackArg), InstallDeferredDns);
+-    });
++    return StartDeferredIoctlv(fd, cmd, numIn, numOut, vectorPtr, AsyncRoute(callback, callbackArg));
+ }
+ 
+ bool Network_HLE_TakeSyncResult(uint64_t token, int32_t* result) {
+@@ -857,17 +935,26 @@
+         return false;
+     }
+ 
++    constexpr uint16_t kThreadStateRunning = 2;
+     constexpr uint16_t kThreadStateWaiting = 4;
+     constexpr uint32_t kThreadStateOffset = 0x2C8u;
+     constexpr uint32_t kThreadQueueOffset = 0x2DCu;
+     constexpr uint32_t kThreadNextOffset = 0x2E0u;
+     constexpr uint32_t kThreadPrevOffset = 0x2E4u;
+     try {
+-        return Memory::Read16(route.expectedThread + kThreadStateOffset) == kThreadStateWaiting &&
+-               Memory::Read32(route.expectedThread + kThreadQueueOffset) == route.waitQueue &&
+-               Memory::Read32(route.waitQueue) == route.expectedThread &&
+-               Memory::Read32(route.waitQueue + 4u) == route.expectedThread &&
+-               Memory::Read64(route.waitQueue + 8u) == route.token &&
++        if (Memory::Read64(route.waitQueue + 8u) != route.token) {
++            return false;
++        }
++        const uint16_t state = Memory::Read16(route.expectedThread + kThreadStateOffset);
++        const uint32_t queue = Memory::Read32(route.expectedThread + kThreadQueueOffset);
++        const uint32_t head = Memory::Read32(route.waitQueue);
++        const uint32_t tail = Memory::Read32(route.waitQueue + 4u);
++        // Woken before its answer: it asks for the answer itself (FinishDeferredIosWait).
++        if (state == kThreadStateRunning && queue == 0 && head == 0 && tail == 0) {
++            return Memory::Read32(0x800000E4u) == route.expectedThread;
++        }
++        return state == kThreadStateWaiting && queue == route.waitQueue &&
++               head == route.expectedThread && tail == route.expectedThread &&
+                Memory::Read32(route.expectedThread + kThreadNextOffset) == 0 &&
+                Memory::Read32(route.expectedThread + kThreadPrevOffset) == 0;
+     } catch (const Memory::AccessViolation&) {
+@@ -899,8 +986,7 @@
+ 
+ static std::optional<int32_t> ProbeDeferredPoll(
+     DeferredPollWork& work, NetworkPollContract::Timeout::TimePoint now) {
+-    const int nativeResult = NetworkPollContract::ProbeNow(
+-        work.descriptors, NetworkHle::CopiedPollSocketIsStillValid);
++    const int nativeResult = ProbePoll(work.descriptors);
+     const int32_t result = nativeResult < 0 ? SocketResult(nativeResult, false) : nativeResult;
+     if (work.timeout.ShouldRemainPending(nativeResult, now)) {
+         return std::nullopt;
+@@ -925,6 +1011,14 @@
+     }
+ 
+     const bool identityIsCurrent = DeferredConnectSocketIsStillValid(work);
++    if (identityIsCurrent) {
++        WiiSocket& socket = g_sockets[work.wiiFd];
++        const bool retrying = StillConnecting(socket);
++        work.nativeFd = socket.native;
++        if (retrying) {
++            return std::nullopt;
++        }
++    }
+     int pollResult = 0;
+     if (identityIsCurrent) {
+         pollResult = ProbeConnectSettled(work.nativeFd, 0);
+@@ -951,23 +1045,76 @@
+     return ClassifySettledConnect(work.nativeFd);
+ }
+ 
++static std::optional<int32_t> ProbeDeferredReceive(
++    DeferredReceiveWork& work, NetworkPollContract::Timeout::TimePoint now) {
++    if (work.initialResult) {
++        return *work.initialResult;
++    }
++    if (!SocketIdentityIsCurrent(work.wiiFd, work.nativeFd, work.socketGeneration)) {
++        return -SO_ENOTCONN;
++    }
++    WiiSocket& socket = g_sockets[work.wiiFd];
++    const bool retrying = StillConnecting(socket);
++    work.nativeFd = socket.native;
++    if (retrying) {
++        work.timeout = NetworkPollContract::Timeout::FromMilliseconds(kBlockingReceiveTimeoutMilliseconds);
++        return std::nullopt;
++    }
++    const bool expired = work.timeout.IsExpired(now);
++    if (!expired && !WaitForReadable(work.nativeFd, 0)) {
++        return std::nullopt;
++    }
++    const int32_t result = ReceiveNow(work.wiiFd, work.flags, work.out, work.from);
++    if (result != -SO_EAGAIN) {
++        return result;
++    }
++    if (!expired) {
++        return std::nullopt;
++    }
++    NetFail("recv fd=%u: no answer within %d s", work.wiiFd,
++            static_cast<int>(kBlockingReceiveTimeoutMilliseconds / 1000));
++    return result;
++}
++
+ bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
+     if (!cpu) {
+         return false;
      }
      NoteDeferredNetworkSchedulerThread("completion pump");
  
@@ -1670,10 +2090,75 @@ diff --git a/runtime/src/hle/net/network_deferred.cpp b/runtime/src/hle/net/netw
  
          const DeferredNetworkRoute& route = completion.work.route;
          if (route.kind == DeferredNetworkCompletionKind::SyncWaitQueue &&
+@@ -1066,5 +1213,29 @@
+         DeliverDeferredNetworkResult(cpu, store, route, result);
+         handledAny = true;
+     }
++
++    for (auto it = store.pendingReceives.begin(); it != store.pendingReceives.end();) {
++        const DeferredNetworkRoute route = it->route;
++        if (route.kind == DeferredNetworkCompletionKind::SyncWaitQueue &&
++            !DeferredNetworkWaiterIsValid(route)) {
++            it = store.pendingReceives.erase(it);
++            continue;
++        }
++
++        std::optional<int32_t> result;
++        try {
++            result = ProbeDeferredReceive(*it, now);
++        } catch (const Memory::AccessViolation&) {
++            result = -SO_EINVAL;
++        }
++        if (!result) {
++            ++it;
++            continue;
++        }
++        g_lastSocketError = std::min(*result, 0);
++        it = store.pendingReceives.erase(it);
++        DeliverDeferredNetworkResult(cpu, store, route, *result);
++        handledAny = true;
++    }
+     return handledAny;
+ }
 diff --git a/runtime/src/hle/net/network_internal.h b/runtime/src/hle/net/network_internal.h
 --- a/runtime/src/hle/net/network_internal.h
 +++ b/runtime/src/hle/net/network_internal.h
-@@ -204,6 +204,7 @@
+@@ -53,6 +53,7 @@
+ #include <cerrno>
+ #include <fcntl.h>
+ #include <netdb.h>
++#include <netinet/tcp.h>
+ #include <poll.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
+@@ -138,16 +139,26 @@
+     // fd is recycled, so a new socket reports its own failures again.
+     int32_t lastLoggedSendError = 0;
+     int32_t lastLoggedRecvError = 0;
++    // Quiet reconnect (StillConnecting): set until the server answers or the time is up; when the next try is
++    // due; since when the server owes an answer; and what the game has sent so far, to send again.
++    std::chrono::steady_clock::time_point retryUntil{};
++    std::chrono::steady_clock::time_point retryAt{};
++    std::chrono::steady_clock::time_point quietSince{};
++    int retries = 0;
++    bool reconnecting = false;
++    std::vector<uint8_t> unanswered;
+ };
+ 
+ extern std::array<WiiSocket, kWiiSocketMax> g_sockets;
+ extern int32_t g_lastSocketError;
++extern uint32_t g_webLoginAddress;  // where the last nas.* lookup pointed
+ 
+ // Dolphin's WiiSocket::CloseFd and WiiSocket::Shutdown resolve every operation
+ // still queued on the socket at the moment it goes away instead of letting them
+ // linger (IOS/Network/Socket.cpp:214-235 and 164-212). Defined below, next to
+ // the deferred store it walks.
+ void AbortPendingDeferredConnects(uint32_t wiiFd, int32_t result);
++void AbortPendingDeferredReceives(uint32_t wiiFd, int32_t result);
+ 
+ enum class NasSslWriteAction {
+     PassThrough,
+@@ -204,6 +215,7 @@
  // Routine per-packet traffic must not be reported here. Host error codes are
  // captured before the call, because std::fprintf may clobber errno.
  void NetFail(const char* format, ...);
@@ -1681,489 +2166,239 @@ diff --git a/runtime/src/hle/net/network_internal.h b/runtime/src/hle/net/networ
  bool EnsureSocketRuntime();
  int NativeLastError();
  int32_t TranslateSocketError(int err, bool isReadWrite = true);
+@@ -232,6 +244,13 @@
+ bool SocketIdentityIsCurrent(uint32_t wiiFd, NativeSocket nativeFd, uint64_t generation);
+ bool CopiedPollSocketIsStillValid(const NetworkPollContract::CopiedDescriptor& descriptor);
+ 
++// Quiet reconnects, see StillConnecting in network_core.cpp. ProbePoll is ProbeNow without the connections
++// that are still being retried.
++int ConnectWiiSocket(WiiSocket& socket, const sockaddr_in& peer);
++bool StillConnecting(WiiSocket& socket);
++void NoteSent(WiiSocket& socket, const uint8_t* data, size_t size);
++int ProbePoll(std::vector<NetworkPollContract::CopiedDescriptor>& descriptors);
++
+ // SO_POLL request marshalling, shared by the direct (timeout-zero) path in
+ // network_socket.cpp and the scheduler-queued path in network_deferred.cpp.
+ bool ValidatePollRequest(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen,
+@@ -244,6 +263,8 @@
+ // network_socket.cpp
+ void CleanupAllWiiSockets();
+ sockaddr_in ReadWiiSockAddr(uint32_t addr);
++// One receive that never waits: -SO_EAGAIN while nothing has arrived. `from` may be empty.
++int32_t ReceiveNow(uint32_t wiiFd, uint32_t flags, const IoVector& out, const IoVector& from);
+ int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t outBuf,
+                          uint32_t outLen);
+ int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in,
 diff --git a/runtime/src/hle/net/network_socket.cpp b/runtime/src/hle/net/network_socket.cpp
 --- a/runtime/src/hle/net/network_socket.cpp
 +++ b/runtime/src/hle/net/network_socket.cpp
-@@ -1,530 +1,553 @@
--#include "network_internal.h"
--
--namespace NetworkHle {
--
--static int32_t NewWiiSocket(uint32_t af, uint32_t type, uint32_t protocol) {
--    if (!EnsureSocketRuntime()) {
--        return -SO_EINVAL;
--    }
--    const int nativeAf = MapWiiAf(af);
--    const int nativeType = MapWiiSocketType(type);
--    if (nativeAf < 0 || nativeType < 0) {
--        return -SO_EINVAL;
--    }
--    NativeSocket s = ::socket(nativeAf, nativeType, protocol);
--    const int hostError = s == kInvalidSocket ? NativeLastError() : 0;
--    const int32_t wiiFd = AddWiiSocket(s, nativeAf, nativeType, static_cast<int>(protocol));
--    if (wiiFd < 0) {
--        NetFail("SO_SOCKET af=%u type=%u proto=%u failed host=%d wii=%d", af, type, protocol,
--                hostError, wiiFd);
--    }
--    return wiiFd;
--}
--
--static int32_t DeleteWiiSocket(uint32_t fd) {
--    WiiSocket* s = GetWiiSocket(fd);
--    if (!s) {
--        return -SO_EBADF;
--    }
--    ClearSslSessionsForSocket(fd);
--    CloseNativeSocket(s->native);
--    *s = {};
--    s->native = kInvalidSocket;
--    // Dolphin fails everything still parked on the socket with -SO_ENOTCONN the
--    // moment the descriptor closes. Leaving a blocking connect to notice on its
--    // own kept the guest OSThread asleep until the next scheduler pump and then
--    // reported -SO_EBADF instead.
--    AbortPendingDeferredConnects(fd, -SO_ENOTCONN);
--    return 0;
--}
--
--// Dolphin: WiiSockMan::Clean (IOS/Network/Socket.h:278) destroys every WiiSocket,
--// which closes its host descriptor and fails its pending operations. Going
--// through DeleteWiiSocket keeps SSL sessions, buffered NAS writes and parked
--// connects from surviving the sockets they were bound to.
--void CleanupAllWiiSockets() {
--    for (uint32_t fd = 0; fd < static_cast<uint32_t>(kWiiSocketMax); ++fd) {
--        if (g_sockets[fd].native != kInvalidSocket) {
--            DeleteWiiSocket(fd);
--        }
--    }
--}
--
--struct WiiSockAddrIn {
--    uint8_t len = 8;
--    uint8_t family = kWiiAfInet;
--    uint16_t port = 0;
--    uint32_t addr = 0;
--};
--
--sockaddr_in ReadWiiSockAddr(uint32_t addr) {
--    sockaddr_in native{};
--    native.sin_family = AF_INET;
--    native.sin_port = htons(Memory::Read16(addr + 2));
--    native.sin_addr.s_addr = htonl(Memory::Read32(addr + 4));
--    return native;
--}
--
--static void WriteWiiSockAddr(uint32_t addr, const sockaddr_in& native, uint32_t len) {
--    if (!addr) {
--        return;
--    }
--    Memory::Write8(addr, static_cast<uint8_t>(std::min<uint32_t>(len, 8)));
--    Memory::Write8(addr + 1, kWiiAfInet);
--    Memory::Write16(addr + 2, ntohs(native.sin_port));
--    Memory::Write32(addr + 4, ntohl(native.sin_addr.s_addr));
--}
--
--static int MapSockOptLevel(uint32_t level) {
--    return level == 0xFFFF ? SOL_SOCKET : static_cast<int>(level);
--}
--
--static int MapSockOptName(uint32_t optname) {
--    switch (optname) {
--    case 0x4:
--        return SO_REUSEADDR;
--    case 0x80:
--        return SO_LINGER;
--    case 0x100:
--        return SO_OOBINLINE;
--    case 0x1001:
--        return SO_SNDBUF;
--    case 0x1002:
--        return SO_RCVBUF;
--    case 0x1008:
--        return SO_TYPE;
--    case 0x1009:
--        return SO_ERROR;
--    default:
--        return static_cast<int>(optname);
--    }
--}
--
--static in_addr ResolveDefaultInterfaceIp() {
--    in_addr fallback{};
--    fallback.s_addr = inet_addr("10.0.1.30");
--    if (!EnsureSocketRuntime()) {
--        return fallback;
--    }
--
--    NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
--    if (s == kInvalidSocket) {
--        return fallback;
--    }
--
--    sockaddr_in remote{};
--    remote.sin_family = AF_INET;
--    remote.sin_addr.s_addr = inet_addr("8.8.8.8");
--    remote.sin_port = htons(53);
--    connect(s, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote));
--
--    sockaddr_in local{};
--    socklen_t len = sizeof(local);
--    if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) != 0) {
--        CloseNativeSocket(s);
--        return fallback;
--    }
--    CloseNativeSocket(s);
--    return local.sin_addr;
--}
--
--static int32_t HandleInetAton(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen) {
--    if (!inBuf || !outBuf || outLen < 4) {
--        return 0;
--    }
--    const std::string host = ReadGuestString(inBuf, inLen ? inLen : 256);
--    in_addr addr{};
--    if (inet_pton(AF_INET, host.c_str(), &addr) != 1) {
--        // Hostnames are resolved only through the deferred boundary. Numeric
--        // conversion is the sole direct path because inet_pton cannot block.
--        return 0;
--    }
--    Memory::Write32(outBuf, ntohl(addr.s_addr));
--    return 1;
--}
--
--static int32_t HandleInetPton(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen) {
--    if (!inBuf || !outBuf || outLen < 8) {
--        return 0;
--    }
--    const std::string address = ReadGuestString(inBuf, inLen ? inLen : 256);
--    in_addr parsed{};
--    if (inet_pton(AF_INET, address.c_str(), &parsed) != 1) {
--        return 0;
--    }
--    Memory::Write32(outBuf + 4u, ntohl(parsed.s_addr));
--    return 1;
--}
--
--int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen) {
--    switch (cmd) {
--    case IOCTL_SO_INITINTERFACE:
--    case IOCTL_SO_SETINTERFACE:
--        return 0;
--    case IOCTL_SO_SOCKET:
--        if (!inBuf || inLen < 12) return -SO_EINVAL;
--        return NewWiiSocket(Memory::Read32(inBuf), Memory::Read32(inBuf + 4), Memory::Read32(inBuf + 8));
--    case IOCTL_SO_CLOSE:
--        if (!inBuf || inLen < 4) return -SO_EINVAL;
--        return DeleteWiiSocket(Memory::Read32(inBuf));
--    case IOCTL_SO_BIND:
--    case IOCTL_SO_CONNECT: {
--        if (!inBuf || inLen < 16) return -SO_EINVAL;
--        const uint32_t requestFd = Memory::Read32(inBuf);
--        WiiSocket* s = GetWiiSocket(requestFd);
--        if (!s) {
--            return -SO_EBADF;
--        }
--        sockaddr_in addr = ReadWiiSockAddr(inBuf + 8);
--        const int ret = (cmd == IOCTL_SO_BIND)
--            ? bind(s->native, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))
+@@ -1,3 +1,5 @@
++#include <vector>
++#include <cstring>
+ #include "network_internal.h"
+ 
+ namespace NetworkHle {
+@@ -35,6 +37,7 @@
+     // own kept the guest OSThread asleep until the next scheduler pump and then
+     // reported -SO_EBADF instead.
+     AbortPendingDeferredConnects(fd, -SO_ENOTCONN);
++    AbortPendingDeferredReceives(fd, -SO_ENOTCONN);
+     return 0;
+ }
+ 
+@@ -59,6 +62,9 @@
+ 
+ sockaddr_in ReadWiiSockAddr(uint32_t addr) {
+     sockaddr_in native{};
++#if defined(__SWITCH__)
++    native.sin_len = sizeof(native);
++#endif
+     native.sin_family = AF_INET;
+     native.sin_port = htons(Memory::Read16(addr + 2));
+     native.sin_addr.s_addr = htonl(Memory::Read32(addr + 4));
+@@ -75,6 +81,55 @@
+     Memory::Write32(addr + 4, ntohl(native.sin_addr.s_addr));
+ }
+ 
++int32_t ReceiveNow(uint32_t wiiFd, uint32_t flags, const IoVector& out, const IoVector& from) {
++    WiiSocket* s = GetWiiSocket(wiiFd);
++    if (!s) return -SO_EBADF;
++    char* guestData = reinterpret_cast<char*>(Memory::GetPointer(out.address, out.size));
++#if defined(__SWITCH__)
++    // Horizon's bsd service cannot write into the guest-RAM alias mapping (recv returned
++    // EFAULT, errno 14, and Retro WFC reported error 20100): receive into ordinary heap
++    // memory and copy into the guest buffer.
++    thread_local std::vector<char> recvBounce;
++    if (recvBounce.size() < out.size) recvBounce.resize(out.size);
++    char* data = guestData ? recvBounce.data() : nullptr;
++#else
++    char* data = guestData;
++#endif
++    sockaddr_in peer{};
++    socklen_t peerLen = sizeof(peer);
++    sockaddr* peerPtr = from.address && from.size >= 8 ? reinterpret_cast<sockaddr*>(&peer) : nullptr;
++    const int ret = recvfrom(s->native, data, static_cast<int>(out.size), static_cast<int>(flags & 0x03),
++                             peerPtr, peerPtr ? &peerLen : nullptr);
++    const int nativeErr = ret < 0 ? NativeLastError() : 0;
++#if defined(__SWITCH__)
++    if (ret > 0 && guestData) {
++        std::memcpy(guestData, data, static_cast<size_t>(ret));
++    }
++#endif
++    if (ret >= 0 && peerPtr) {
++        WriteWiiSockAddr(from.address, peer, static_cast<uint32_t>(peerLen));
++    }
++    const int32_t result = ret >= 0 ? SocketResult(ret) : SocketErrorResult(nativeErr);
++    if (ret > 0) {
++        s->retryUntil = {};
++    } else if (StillConnecting(*s)) {
++        return g_lastSocketError = -SO_EAGAIN;
++    }
++    if (ret < 0 && result != -SO_EAGAIN && result != s->lastLoggedRecvError) {
++        s->lastLoggedRecvError = result;
++        NetFail("recv failed fd=%u host=%d wii=%d", wiiFd, nativeErr, result);
++    }
++    // The game shows every login server problem as 61010 or 91010: log which one it was. The login
++    // server's messages start with "\error\", and its library reads with flag 4 (NHTTP's keep-alive
++    // check also does, one byte at a time).
++    if (ret > 0 && std::string_view(data, static_cast<size_t>(ret)).starts_with("\\error\\")) {
++        NetFail("login server: %.*s", ret, data);
++    } else if (ret == 0 && s->type == SOCK_STREAM && (flags & 0x04u) && out.size > 1) {
++        NetFail("fd=%u closed by the server", wiiFd);
++    }
++    return result;
++}
++
+ static int MapSockOptLevel(uint32_t level) {
+     return level == 0xFFFF ? SOL_SOCKET : static_cast<int>(level);
+ }
+@@ -113,6 +168,9 @@
+     }
+ 
+     sockaddr_in remote{};
++#if defined(__SWITCH__)
++    remote.sin_len = sizeof(remote);
++#endif
+     remote.sin_family = AF_INET;
+     remote.sin_addr.s_addr = inet_addr("8.8.8.8");
+     remote.sin_port = htons(53);
+@@ -178,14 +236,22 @@
+         sockaddr_in addr = ReadWiiSockAddr(inBuf + 8);
+         const int ret = (cmd == IOCTL_SO_BIND)
+             ? bind(s->native, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))
 -            : connect(s->native, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
--        int32_t result = 0;
--        if (cmd == IOCTL_SO_CONNECT && ret < 0) {
--            // Nonblocking connects only (blocking ones go through
--            // Network_HLE_StartIoctl*). Dolphin passes the raw error through here
--            // (IOS/Network/Socket.cpp:344-346); the guest's connect loop needs to
--            // see SO_EINPROGRESS/SO_EALREADY/SO_EISCONN as distinct states.
++            : ConnectWiiSocket(*s, addr);
+         int32_t result = 0;
+         if (cmd == IOCTL_SO_CONNECT && ret < 0) {
+             // Nonblocking connects only (blocking ones go through
+             // Network_HLE_StartIoctl*). Dolphin passes the raw error through here
+             // (IOS/Network/Socket.cpp:344-346); the guest's connect loop needs to
+             // see SO_EINPROGRESS/SO_EALREADY/SO_EISCONN as distinct states.
 -            result = SocketErrorResult(NormalizeConnectError(NativeLastError()), false);
--        } else {
--            result = SocketResult(ret, false);
--        }
--        if (cmd == IOCTL_SO_CONNECT && result == 0) {
--            s->peerPort = ntohs(addr.sin_port);
--            s->peerAddr = addr;
--            s->hasPeerAddr = true;
--        }
--        return result;
--    }
--    case IOCTL_SO_FCNTL: {
--        if (!inBuf || inLen < 12) return -SO_EINVAL;
--        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
--        if (!s) return -SO_EBADF;
--        const uint32_t op = Memory::Read32(inBuf + 4);
--        const uint32_t arg = Memory::Read32(inBuf + 8);
--        if (op == 3) {
--            return s->nonblocking ? 4 : 0;
--        }
--        if (op == 4) {
--            s->nonblocking = (arg & 4) != 0;
--            return 0;
--        }
--        return 0;
--    }
--    case IOCTL_SO_GETSOCKNAME:
--    case IOCTL_SO_GETPEERNAME: {
--        if (!inBuf || !outBuf || inLen < 4 || outLen < 8) return -SO_EINVAL;
--        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
--        if (!s) return -SO_EBADF;
--        sockaddr_in addr{};
--        socklen_t len = sizeof(addr);
--        const int ret = (cmd == IOCTL_SO_GETSOCKNAME)
--            ? getsockname(s->native, reinterpret_cast<sockaddr*>(&addr), &len)
--            : getpeername(s->native, reinterpret_cast<sockaddr*>(&addr), &len);
--        if (ret == 0) {
--            WriteWiiSockAddr(outBuf, addr, static_cast<uint32_t>(len));
--        }
--        return SocketResult(ret, false);
--    }
--    case IOCTL_SO_GETSOCKOPT: {
--        if (!outBuf || outLen < 0x14) return -SO_EINVAL;
--        WiiSocket* s = GetWiiSocket(Memory::Read32(outBuf));
--        if (!s) return -SO_EBADF;
--        const int level = MapSockOptLevel(Memory::Read32(outBuf + 4));
--        const int optname = MapSockOptName(Memory::Read32(outBuf + 8));
--        int value = 0;
--        socklen_t valueLen = sizeof(value);
--        const int ret = getsockopt(s->native, level, optname, reinterpret_cast<char*>(&value), &valueLen);
--        Memory::Write32(outBuf + 0x0C, static_cast<uint32_t>(valueLen));
--        Memory::Write32(outBuf + 0x10, static_cast<uint32_t>(value));
--        return SocketResult(ret, false);
--    }
--    case IOCTL_SO_SETSOCKOPT: {
--        if (!inBuf || inLen < 0x10) return -SO_EINVAL;
--        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
--        if (!s) return -SO_EBADF;
--        const int level = MapSockOptLevel(Memory::Read32(inBuf + 4));
--        const int optname = MapSockOptName(Memory::Read32(inBuf + 8));
++            const int hostError = NormalizeConnectError(NativeLastError());
++            result = SocketErrorResult(hostError, false);
++            if (!IsWouldBlockError(hostError) && result != -SO_EISCONN) {
++                if (StillConnecting(*s)) {
++                    return g_lastSocketError = -SO_EINPROGRESS;
++                }
++                NetFail("SO_CONNECT fd=%u port %u FAILED host=%d wii=%d", requestFd,
++                        static_cast<unsigned>(ntohs(addr.sin_port)), hostError, result);
++            }
+         } else {
+             result = SocketResult(ret, false);
+         }
+@@ -245,9 +311,18 @@
+         if (!s) return -SO_EBADF;
+         const int level = MapSockOptLevel(Memory::Read32(inBuf + 4));
+         const int optname = MapSockOptName(Memory::Read32(inBuf + 8));
 -        const uint32_t optLen = std::min<uint32_t>(Memory::Read32(inBuf + 0x0C), inLen - 0x10);
 -        const char* optVal = reinterpret_cast<const char*>(Memory::GetPointer(inBuf + 0x10, optLen));
 -        return SocketResult(setsockopt(s->native, level, optname, optVal, static_cast<int>(optLen)), false);
--    }
--    case IOCTL_SO_LISTEN: {
--        if (!inBuf || inLen < 8) return -SO_EINVAL;
--        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
--        if (!s) {
--            return -SO_EBADF;
--        }
--        return SocketResult(listen(s->native, static_cast<int>(Memory::Read32(inBuf + 4))), false);
--    }
--    case IOCTL_SO_SHUTDOWN: {
--        // Dolphin: WiiSocket::Shutdown (IOS/Network/Socket.cpp:164-212).
--        if (!inBuf || inLen < 8) return -SO_EINVAL;
--        const uint32_t wiiFd = Memory::Read32(inBuf);
--        WiiSocket* s = GetWiiSocket(wiiFd);
--        if (!s) return -SO_EBADF;
--        const uint32_t how = Memory::Read32(inBuf + 4);
--        if (how > 2) {
--            return -SO_EINVAL;
--        }
--
--        int socketType = 0;
--        socklen_t socketTypeLen = sizeof(socketType);
--        if (getsockopt(s->native, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&socketType),
--                       &socketTypeLen) != 0 ||
--            (socketType != SOCK_STREAM && socketType != SOCK_DGRAM)) {
--            return -SO_EBADF;
--        }
--        if (socketType == SOCK_DGRAM) {
--            // The Wii does nothing and reports success for UDP. Passing this
--            // through to the host returned ENOTCONN for an unconnected datagram
--            // socket, which made the guest's teardown path bail out early and
--            // leak the descriptor.
--            return SO_SUCCESS;
--        }
--
--        const int32_t result = SocketResult(shutdown(s->native, static_cast<int>(how)), false);
--        if (how == 1 || how == 2) {
--            // Dolphin aborts a pending blocking connect with -SO_ENETUNREACH
--            // when the write half is shut down.
--            AbortPendingDeferredConnects(wiiFd, -SO_ENETUNREACH);
--        }
--        return result;
--    }
--    case IOCTL_SO_POLL: {
--        uint32_t descriptorCount = 0;
--        if (!ValidatePollRequest(inBuf, inLen, outBuf, outLen, descriptorCount)) {
--            return -SO_EINVAL;
--        }
--
--        // Zero-timeout readiness probes intentionally take this direct path.
--        // ProbeNow always passes timeout zero to the host API, so this cannot
--        // stall the emulation thread. Finite and infinite waits are copied and
--        // serviced by the scheduler queue instead.
--        std::vector<NetworkPollContract::CopiedDescriptor> descriptors =
--            CopyPollDescriptors(outBuf, descriptorCount);
++        uint32_t optVal[5]{};  // the guest's words are big-endian
++        const uint32_t optLen = std::min({Memory::Read32(inBuf + 0x0C), inLen - 0x10, static_cast<uint32_t>(sizeof(optVal))});
++        for (uint32_t i = 0; i < optLen / 4u; ++i) {
++            optVal[i] = Memory::Read32(inBuf + 0x10 + i * 4u);
++        }
++        const int32_t result = SocketResult(
++            setsockopt(s->native, level, optname, reinterpret_cast<const char*>(optVal), static_cast<int>(optLen)), false);
++        if (result < 0) {
++            NetFail("SO_SETSOCKOPT level=%#x name=%#x len=%u -> %d", Memory::Read32(inBuf + 4),
++                    Memory::Read32(inBuf + 8), optLen, result);
++        }
++        return result;
+     }
+     case IOCTL_SO_LISTEN: {
+         if (!inBuf || inLen < 8) return -SO_EINVAL;
+@@ -283,12 +358,17 @@
+             return SO_SUCCESS;
+         }
+ 
++        s->retryUntil = {};  // the game is done with it
+         const int32_t result = SocketResult(shutdown(s->native, static_cast<int>(how)), false);
+         if (how == 1 || how == 2) {
+             // Dolphin aborts a pending blocking connect with -SO_ENETUNREACH
+             // when the write half is shut down.
+             AbortPendingDeferredConnects(wiiFd, -SO_ENETUNREACH);
+         }
++        if (how == 0 || how == 2) {
++            // How the guest cancels a web request: its blocked receive reads end of stream.
++            AbortPendingDeferredReceives(wiiFd, 0);
++        }
+         return result;
+     }
+     case IOCTL_SO_POLL: {
+@@ -303,8 +383,7 @@
+         // serviced by the scheduler queue instead.
+         std::vector<NetworkPollContract::CopiedDescriptor> descriptors =
+             CopyPollDescriptors(outBuf, descriptorCount);
 -        const int nativeResult =
 -            NetworkPollContract::ProbeNow(descriptors, CopiedPollSocketIsStillValid);
--        const int32_t result = nativeResult < 0 ? SocketResult(nativeResult, false) : nativeResult;
--        WritePollResults(outBuf, descriptors);
--        return result;
--    }
--    case IOCTL_SO_GETHOSTID:
--        return static_cast<int32_t>(ntohl(ResolveDefaultInterfaceIp().s_addr));
--    case IOCTL_SO_GETHOSTBYNAME:
--        // Valid hostname lookups are installed through the deferred boundary.
--        // This defensive path handles only a malformed/unroutable entry call and
--        // must never invoke the host resolver on the guest scheduler thread.
--        NetFail("SO_GETHOSTBYNAME took the direct path (deferred boundary bypassed); "
--                "name resolution failed");
--        return -1;
--    case IOCTL_SO_GETLASTERROR:
--        return g_lastSocketError;
--    case IOCTL_SO_INETATON:
--        return HandleInetAton(inBuf, inLen, outBuf, outLen);
--    case IOCTL_SO_INETPTON:
--        return HandleInetPton(inBuf, inLen, outBuf, outLen);
--    case IOCTL_SO_INETNTOP: {
--        if (!inBuf || !outBuf || inLen < 12) return -SO_EINVAL;
--        char text[32]{};
--        std::snprintf(text, sizeof(text), "%u.%u.%u.%u", Memory::Read8(inBuf + 8), Memory::Read8(inBuf + 9),
--                      Memory::Read8(inBuf + 10), Memory::Read8(inBuf + 11));
--        const uint32_t size = std::min<uint32_t>(outLen ? outLen - 1 : 0, static_cast<uint32_t>(std::strlen(text)));
--        CopyToGuest(outBuf, text, size);
--        Memory::Write8(outBuf + size, 0);
--        return 0;
--    }
--    default:
--        // SO_ACCEPT (cmd 1) has no handler and lands here too.
--        return -SO_EINVAL;
--    }
--}
--
--static int32_t HandleGetInterfaceOpt(const std::vector<IoVector>& in, const std::vector<IoVector>& out) {
--    if (in.empty() || out.empty() || in[0].size < 8) {
--        return -SO_EINVAL;
--    }
--    const uint32_t param = Memory::Read32(in[0].address);
--    const uint32_t opt = Memory::Read32(in[0].address + 4);
--    uint32_t offset = 0;
--    if (!out.empty() && out[0].size >= 8) {
--        offset = Memory::Read32(out[0].address + 4);
--    }
--
--    switch (opt) {
--    case 0xb003:
--        Memory::Write32(out[0].address, 0x08080808);
--        if (out[0].size >= 8) {
--            Memory::Write32(out[0].address + 4, 0x08080404);
--        }
--        return 0;
--    case 0x1003:
--        Memory::Write32(out[0].address, 0);
--        return 0;
--    case 0x1004: {
--        const std::array<uint8_t, 6>& mac = RuntimeMacAddress();
--        CopyToGuest(out[0].address, mac.data(), std::min<uint32_t>(out[0].size, mac.size()));
--        return 0;
--    }
--    case 0x1005:
--        Memory::Write32(out[0].address, 1);
--        return 0;
--    case 0x3001:
--        Memory::Write32(out[0].address, 0x10);
--        return 0;
--    case 0x4002:
--        Memory::Write32(out[0].address, 1);
--        return 0;
--    case 0x4003: {
--        if (out.size() > 1 && out[1].address) {
--            Memory::Write32(out[1].address, 0x0C);
--        }
--        const uint32_t hostOrderIp = ntohl(ResolveDefaultInterfaceIp().s_addr);
--        Memory::Write32(out[0].address, hostOrderIp);
--        if (out[0].size >= 12) {
--            Memory::Write32(out[0].address + 4, 0xFFFFFF00);
--            Memory::Write32(out[0].address + 8, (hostOrderIp & 0xFFFFFF00) | 0xFF);
--        }
--        return 0;
--    }
--    case 0x4005:
--        Memory::Write32(out[0].address, 0x20);
--        return 0;
--    case 0x4006:
--        if (out[0].size >= offset + 24) {
--            Memory::Write32(out[0].address + offset, 0);
--            Memory::Write32(out[0].address + offset + 4, 0);
--            Memory::Write32(out[0].address + offset + 8, 0);
--            Memory::Write32(out[0].address + offset + 12, 1);
--            Memory::Write64(out[0].address + offset + 16, 0);
--            offset += 24;
--        }
--        if (out.size() > 1 && out[1].address) {
--            Memory::Write32(out[1].address, offset);
--        }
--        return 0;
--    case 0x6003:
--    case 0x600a:
--    case 0x600c:
--        Memory::Write32(out[0].address, 0x80);
--        return 0;
--    case 0xb002:
--        Memory::Write32(out[0].address, 2);
--        return 0;
--    default:
--        Memory::Write32(out[0].address, 0);
--        return 0;
--    }
--}
--
--int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const std::vector<IoVector>& out) {
--    switch (cmd) {
--    case IOCTLV_SO_STARTUP:
--        EnsureSocketRuntime();
--        return 0;
--    case IOCTLV_SO_CLEANUP:
--        CleanupAllWiiSockets();
--        return 0;
--    case IOCTLV_SO_GETINTERFACEOPT:
--        return HandleGetInterfaceOpt(in, out);
--    case IOCTLV_SO_SETINTERFACEOPT:
--        return 0;
--    case IOCTLV_SO_GETADDRINFO:
--        // As with SO_GETHOSTBYNAME: resolution belongs to the deferred boundary.
--        NetFail("SO_GETADDRINFO took the direct path (deferred boundary bypassed); "
--                "name resolution failed");
--        return SO_ERROR_HOST_NOT_FOUND;
--    case IOCTLV_SO_SENDTO: {
--        if (in.size() < 2) return -SO_EINVAL;
--        const uint32_t fd = Memory::Read32(in[1].address);
--        WiiSocket* s = GetWiiSocket(fd);
--        if (!s) return -SO_EBADF;
--        // Dolphin: "send/sendto only handles MSG_OOB" - flags &= SO_MSG_OOB
--        // (IOS/Network/Socket.cpp:606-607). SO_MSG_PEEK (0x02) is a receive-only
--        // flag; forwarding it to sendto() makes Winsock reject the whole call.
--        uint32_t flags = Memory::Read32(in[1].address + 4) & 0x01;
--        const uint32_t hasDest = Memory::Read32(in[1].address + 8);
--        sockaddr_in dest{};
--        sockaddr* destPtr = nullptr;
--        socklen_t destLen = 0;
--        if (hasDest) {
--            dest = ReadWiiSockAddr(in[1].address + 0x0C);
--            destPtr = reinterpret_cast<sockaddr*>(&dest);
--            destLen = sizeof(dest);
--        }
--        const auto* data = Memory::GetPointer(in[0].address, in[0].size);
--        std::vector<uint8_t> patched;
--        const NasSslWriteAction nasAction = !destPtr
--            ? PreparePlainNasTcpWrite(*s, data, in[0].size, patched)
--            : NasSslWriteAction::PassThrough;
--        if (nasAction == NasSslWriteAction::Buffered) {
--            return static_cast<int32_t>(in[0].size);
--        }
--
--        const bool patchedWrite = nasAction == NasSslWriteAction::Ready;
--        const uint8_t* sendData = patchedWrite ? patched.data() : data;
--        const uint32_t sendSize = patchedWrite ? static_cast<uint32_t>(patched.size()) : in[0].size;
++        const int nativeResult = ProbePoll(descriptors);
+         const int32_t result = nativeResult < 0 ? SocketResult(nativeResult, false) : nativeResult;
+         WritePollResults(outBuf, descriptors);
+         return result;
+@@ -462,66 +541,55 @@
+         }
+ 
+         const bool patchedWrite = nasAction == NasSslWriteAction::Ready;
++#if defined(__SWITCH__)
++        // Horizon can't lend guest RAM to its bsd service, which copies only up to 4 KiB by itself: a bigger
++        // send failed (EFAULT), like the friend requests after a login with more than 50 friends.
++        if (!patchedWrite) patched.assign(data, data + in[0].size);
++        const uint8_t* sendData = patched.data();
++#else
+         const uint8_t* sendData = patchedWrite ? patched.data() : data;
++#endif
+         const uint32_t sendSize = patchedWrite ? static_cast<uint32_t>(patched.size()) : in[0].size;
 -        const int ret = sendto(s->native, reinterpret_cast<const char*>(sendData), static_cast<int>(sendSize),
 -                               static_cast<int>(flags), destPtr, destLen);
--        const int hostError = ret < 0 ? NativeLastError() : 0;
--        int32_t result = SocketResult(ret);
--        if (patchedWrite && ret == static_cast<int>(sendSize)) {
--            result = static_cast<int32_t>(in[0].size);
--        }
--        // A blocked send is routine; anything else aborts the connection, and
--        // the SDK retries it, so only a change of error is reported.
--        if (ret < 0 && result != -SO_EAGAIN && result != s->lastLoggedSendError) {
--            s->lastLoggedSendError = result;
--            NetFail("send failed fd=%u size=%u host=%d wii=%d", fd, sendSize, hostError, result);
--        }
++        bool reconnecting = StillConnecting(*s);
++        const int ret = reconnecting ? -1 : sendto(s->native, reinterpret_cast<const char*>(sendData),
++                                                   static_cast<int>(sendSize), static_cast<int>(flags), destPtr, destLen);
+         const int hostError = ret < 0 ? NativeLastError() : 0;
+         int32_t result = SocketResult(ret);
++        reconnecting = reconnecting || (ret < 0 && result != -SO_EAGAIN && StillConnecting(*s));
++        if (reconnecting && !s->nonblocking) {
++            // The game expects this send to wait: it goes out with the next connection.
++            s->unanswered.insert(s->unanswered.end(), sendData, sendData + sendSize);
++            g_lastSocketError = 0;
++            return static_cast<int32_t>(in[0].size);
++        }
++        if (reconnecting) {
++            return g_lastSocketError = -SO_EAGAIN;
++        }
+         if (patchedWrite && ret == static_cast<int>(sendSize)) {
+             result = static_cast<int32_t>(in[0].size);
+         }
++        if (ret > 0) {
++            NoteSent(*s, sendData, static_cast<size_t>(ret));
++        }
+         // A blocked send is routine; anything else aborts the connection, and
+         // the SDK retries it, so only a change of error is reported.
+         if (ret < 0 && result != -SO_EAGAIN && result != s->lastLoggedSendError) {
+             s->lastLoggedSendError = result;
+             NetFail("send failed fd=%u size=%u host=%d wii=%d", fd, sendSize, hostError, result);
+         }
 -        return result;
 -    }
 -    case IOCTLV_SO_RECVFROM: {
@@ -2206,572 +2441,26 @@ diff --git a/runtime/src/hle/net/network_socket.cpp b/runtime/src/hle/net/networ
 -        if (ret < 0 && result != -SO_EAGAIN && result != s->lastLoggedRecvError) {
 -            s->lastLoggedRecvError = result;
 -            NetFail("recv failed fd=%u host=%d wii=%d", fd, nativeErr, result);
--        }
--        return result;
--    }
--    default:
--        return -SO_EINVAL;
--    }
--}
--
--}  // namespace NetworkHle
-+#include <vector>
-+#include <cstring>
-+#include "network_internal.h"
-+
-+namespace NetworkHle {
-+
-+static int32_t NewWiiSocket(uint32_t af, uint32_t type, uint32_t protocol) {
-+    if (!EnsureSocketRuntime()) {
-+        return -SO_EINVAL;
-+    }
-+    const int nativeAf = MapWiiAf(af);
-+    const int nativeType = MapWiiSocketType(type);
-+    if (nativeAf < 0 || nativeType < 0) {
-+        return -SO_EINVAL;
-+    }
-+    NativeSocket s = ::socket(nativeAf, nativeType, protocol);
-+    const int hostError = s == kInvalidSocket ? NativeLastError() : 0;
-+    const int32_t wiiFd = AddWiiSocket(s, nativeAf, nativeType, static_cast<int>(protocol));
-+    if (wiiFd < 0) {
-+        NetFail("SO_SOCKET af=%u type=%u proto=%u failed host=%d wii=%d", af, type, protocol,
-+                hostError, wiiFd);
-+    }
-+    return wiiFd;
-+}
-+
-+static int32_t DeleteWiiSocket(uint32_t fd) {
-+    WiiSocket* s = GetWiiSocket(fd);
-+    if (!s) {
-+        return -SO_EBADF;
-+    }
-+    ClearSslSessionsForSocket(fd);
-+    CloseNativeSocket(s->native);
-+    *s = {};
-+    s->native = kInvalidSocket;
-+    // Dolphin fails everything still parked on the socket with -SO_ENOTCONN the
-+    // moment the descriptor closes. Leaving a blocking connect to notice on its
-+    // own kept the guest OSThread asleep until the next scheduler pump and then
-+    // reported -SO_EBADF instead.
-+    AbortPendingDeferredConnects(fd, -SO_ENOTCONN);
-+    return 0;
-+}
-+
-+// Dolphin: WiiSockMan::Clean (IOS/Network/Socket.h:278) destroys every WiiSocket,
-+// which closes its host descriptor and fails its pending operations. Going
-+// through DeleteWiiSocket keeps SSL sessions, buffered NAS writes and parked
-+// connects from surviving the sockets they were bound to.
-+void CleanupAllWiiSockets() {
-+    for (uint32_t fd = 0; fd < static_cast<uint32_t>(kWiiSocketMax); ++fd) {
-+        if (g_sockets[fd].native != kInvalidSocket) {
-+            DeleteWiiSocket(fd);
-+        }
-+    }
-+}
-+
-+struct WiiSockAddrIn {
-+    uint8_t len = 8;
-+    uint8_t family = kWiiAfInet;
-+    uint16_t port = 0;
-+    uint32_t addr = 0;
-+};
-+
-+sockaddr_in ReadWiiSockAddr(uint32_t addr) {
-+    sockaddr_in native{};
-+#if defined(__SWITCH__)
-+    native.sin_len = sizeof(native);
-+#endif
-+    native.sin_family = AF_INET;
-+    native.sin_port = htons(Memory::Read16(addr + 2));
-+    native.sin_addr.s_addr = htonl(Memory::Read32(addr + 4));
-+    return native;
-+}
-+
-+static void WriteWiiSockAddr(uint32_t addr, const sockaddr_in& native, uint32_t len) {
-+    if (!addr) {
-+        return;
-+    }
-+    Memory::Write8(addr, static_cast<uint8_t>(std::min<uint32_t>(len, 8)));
-+    Memory::Write8(addr + 1, kWiiAfInet);
-+    Memory::Write16(addr + 2, ntohs(native.sin_port));
-+    Memory::Write32(addr + 4, ntohl(native.sin_addr.s_addr));
-+}
-+
-+static int MapSockOptLevel(uint32_t level) {
-+    return level == 0xFFFF ? SOL_SOCKET : static_cast<int>(level);
-+}
-+
-+static int MapSockOptName(uint32_t optname) {
-+    switch (optname) {
-+    case 0x4:
-+        return SO_REUSEADDR;
-+    case 0x80:
-+        return SO_LINGER;
-+    case 0x100:
-+        return SO_OOBINLINE;
-+    case 0x1001:
-+        return SO_SNDBUF;
-+    case 0x1002:
-+        return SO_RCVBUF;
-+    case 0x1008:
-+        return SO_TYPE;
-+    case 0x1009:
-+        return SO_ERROR;
-+    default:
-+        return static_cast<int>(optname);
-+    }
-+}
-+
-+static in_addr ResolveDefaultInterfaceIp() {
-+    in_addr fallback{};
-+    fallback.s_addr = inet_addr("10.0.1.30");
-+    if (!EnsureSocketRuntime()) {
-+        return fallback;
-+    }
-+
-+    NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-+    if (s == kInvalidSocket) {
-+        return fallback;
-+    }
-+
-+    sockaddr_in remote{};
-+#if defined(__SWITCH__)
-+    remote.sin_len = sizeof(remote);
-+#endif
-+    remote.sin_family = AF_INET;
-+    remote.sin_addr.s_addr = inet_addr("8.8.8.8");
-+    remote.sin_port = htons(53);
-+    connect(s, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote));
-+
-+    sockaddr_in local{};
-+    socklen_t len = sizeof(local);
-+    if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) != 0) {
-+        CloseNativeSocket(s);
-+        return fallback;
-+    }
-+    CloseNativeSocket(s);
-+    return local.sin_addr;
-+}
-+
-+static int32_t HandleInetAton(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen) {
-+    if (!inBuf || !outBuf || outLen < 4) {
-+        return 0;
-+    }
-+    const std::string host = ReadGuestString(inBuf, inLen ? inLen : 256);
-+    in_addr addr{};
-+    if (inet_pton(AF_INET, host.c_str(), &addr) != 1) {
-+        // Hostnames are resolved only through the deferred boundary. Numeric
-+        // conversion is the sole direct path because inet_pton cannot block.
-+        return 0;
-+    }
-+    Memory::Write32(outBuf, ntohl(addr.s_addr));
-+    return 1;
-+}
-+
-+static int32_t HandleInetPton(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen) {
-+    if (!inBuf || !outBuf || outLen < 8) {
-+        return 0;
-+    }
-+    const std::string address = ReadGuestString(inBuf, inLen ? inLen : 256);
-+    in_addr parsed{};
-+    if (inet_pton(AF_INET, address.c_str(), &parsed) != 1) {
-+        return 0;
-+    }
-+    Memory::Write32(outBuf + 4u, ntohl(parsed.s_addr));
-+    return 1;
-+}
-+
-+int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen) {
-+    switch (cmd) {
-+    case IOCTL_SO_INITINTERFACE:
-+    case IOCTL_SO_SETINTERFACE:
-+        return 0;
-+    case IOCTL_SO_SOCKET:
-+        if (!inBuf || inLen < 12) return -SO_EINVAL;
-+        return NewWiiSocket(Memory::Read32(inBuf), Memory::Read32(inBuf + 4), Memory::Read32(inBuf + 8));
-+    case IOCTL_SO_CLOSE:
-+        if (!inBuf || inLen < 4) return -SO_EINVAL;
-+        return DeleteWiiSocket(Memory::Read32(inBuf));
-+    case IOCTL_SO_BIND:
-+    case IOCTL_SO_CONNECT: {
-+        if (!inBuf || inLen < 16) return -SO_EINVAL;
-+        const uint32_t requestFd = Memory::Read32(inBuf);
-+        WiiSocket* s = GetWiiSocket(requestFd);
-+        if (!s) {
-+            return -SO_EBADF;
-+        }
-+        sockaddr_in addr = ReadWiiSockAddr(inBuf + 8);
-+        const int ret = (cmd == IOCTL_SO_BIND)
-+            ? bind(s->native, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))
-+            : connect(s->native, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-+        int32_t result = 0;
-+        if (cmd == IOCTL_SO_CONNECT && ret < 0) {
-+            // Nonblocking connects only (blocking ones go through
-+            // Network_HLE_StartIoctl*). Dolphin passes the raw error through here
-+            // (IOS/Network/Socket.cpp:344-346); the guest's connect loop needs to
-+            // see SO_EINPROGRESS/SO_EALREADY/SO_EISCONN as distinct states.
-+            result = SocketErrorResult(NormalizeConnectError(NativeLastError()), false);
-+        } else {
-+            result = SocketResult(ret, false);
-+        }
-+        if (cmd == IOCTL_SO_CONNECT && result == 0) {
-+            s->peerPort = ntohs(addr.sin_port);
-+            s->peerAddr = addr;
-+            s->hasPeerAddr = true;
-+        }
-+        return result;
-+    }
-+    case IOCTL_SO_FCNTL: {
-+        if (!inBuf || inLen < 12) return -SO_EINVAL;
-+        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
-+        if (!s) return -SO_EBADF;
-+        const uint32_t op = Memory::Read32(inBuf + 4);
-+        const uint32_t arg = Memory::Read32(inBuf + 8);
-+        if (op == 3) {
-+            return s->nonblocking ? 4 : 0;
-+        }
-+        if (op == 4) {
-+            s->nonblocking = (arg & 4) != 0;
-+            return 0;
-+        }
-+        return 0;
-+    }
-+    case IOCTL_SO_GETSOCKNAME:
-+    case IOCTL_SO_GETPEERNAME: {
-+        if (!inBuf || !outBuf || inLen < 4 || outLen < 8) return -SO_EINVAL;
-+        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
-+        if (!s) return -SO_EBADF;
-+        sockaddr_in addr{};
-+        socklen_t len = sizeof(addr);
-+        const int ret = (cmd == IOCTL_SO_GETSOCKNAME)
-+            ? getsockname(s->native, reinterpret_cast<sockaddr*>(&addr), &len)
-+            : getpeername(s->native, reinterpret_cast<sockaddr*>(&addr), &len);
-+        if (ret == 0) {
-+            WriteWiiSockAddr(outBuf, addr, static_cast<uint32_t>(len));
-+        }
-+        return SocketResult(ret, false);
-+    }
-+    case IOCTL_SO_GETSOCKOPT: {
-+        if (!outBuf || outLen < 0x14) return -SO_EINVAL;
-+        WiiSocket* s = GetWiiSocket(Memory::Read32(outBuf));
-+        if (!s) return -SO_EBADF;
-+        const int level = MapSockOptLevel(Memory::Read32(outBuf + 4));
-+        const int optname = MapSockOptName(Memory::Read32(outBuf + 8));
-+        int value = 0;
-+        socklen_t valueLen = sizeof(value);
-+        const int ret = getsockopt(s->native, level, optname, reinterpret_cast<char*>(&value), &valueLen);
-+        Memory::Write32(outBuf + 0x0C, static_cast<uint32_t>(valueLen));
-+        Memory::Write32(outBuf + 0x10, static_cast<uint32_t>(value));
-+        return SocketResult(ret, false);
-+    }
-+    case IOCTL_SO_SETSOCKOPT: {
-+        if (!inBuf || inLen < 0x10) return -SO_EINVAL;
-+        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
-+        if (!s) return -SO_EBADF;
-+        const int level = MapSockOptLevel(Memory::Read32(inBuf + 4));
-+        const int optname = MapSockOptName(Memory::Read32(inBuf + 8));
-+        const uint32_t optLen = std::min<uint32_t>(Memory::Read32(inBuf + 0x0C), inLen - 0x10);
-+        const char* optVal = reinterpret_cast<const char*>(Memory::GetPointer(inBuf + 0x10, optLen));
-+        return SocketResult(setsockopt(s->native, level, optname, optVal, static_cast<int>(optLen)), false);
-+    }
-+    case IOCTL_SO_LISTEN: {
-+        if (!inBuf || inLen < 8) return -SO_EINVAL;
-+        WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
-+        if (!s) {
-+            return -SO_EBADF;
-+        }
-+        return SocketResult(listen(s->native, static_cast<int>(Memory::Read32(inBuf + 4))), false);
-+    }
-+    case IOCTL_SO_SHUTDOWN: {
-+        // Dolphin: WiiSocket::Shutdown (IOS/Network/Socket.cpp:164-212).
-+        if (!inBuf || inLen < 8) return -SO_EINVAL;
-+        const uint32_t wiiFd = Memory::Read32(inBuf);
-+        WiiSocket* s = GetWiiSocket(wiiFd);
-+        if (!s) return -SO_EBADF;
-+        const uint32_t how = Memory::Read32(inBuf + 4);
-+        if (how > 2) {
-+            return -SO_EINVAL;
-+        }
-+
-+        int socketType = 0;
-+        socklen_t socketTypeLen = sizeof(socketType);
-+        if (getsockopt(s->native, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&socketType),
-+                       &socketTypeLen) != 0 ||
-+            (socketType != SOCK_STREAM && socketType != SOCK_DGRAM)) {
-+            return -SO_EBADF;
-+        }
-+        if (socketType == SOCK_DGRAM) {
-+            // The Wii does nothing and reports success for UDP. Passing this
-+            // through to the host returned ENOTCONN for an unconnected datagram
-+            // socket, which made the guest's teardown path bail out early and
-+            // leak the descriptor.
-+            return SO_SUCCESS;
-+        }
-+
-+        const int32_t result = SocketResult(shutdown(s->native, static_cast<int>(how)), false);
-+        if (how == 1 || how == 2) {
-+            // Dolphin aborts a pending blocking connect with -SO_ENETUNREACH
-+            // when the write half is shut down.
-+            AbortPendingDeferredConnects(wiiFd, -SO_ENETUNREACH);
-+        }
-+        return result;
-+    }
-+    case IOCTL_SO_POLL: {
-+        uint32_t descriptorCount = 0;
-+        if (!ValidatePollRequest(inBuf, inLen, outBuf, outLen, descriptorCount)) {
-+            return -SO_EINVAL;
-+        }
-+
-+        // Zero-timeout readiness probes intentionally take this direct path.
-+        // ProbeNow always passes timeout zero to the host API, so this cannot
-+        // stall the emulation thread. Finite and infinite waits are copied and
-+        // serviced by the scheduler queue instead.
-+        std::vector<NetworkPollContract::CopiedDescriptor> descriptors =
-+            CopyPollDescriptors(outBuf, descriptorCount);
-+        const int nativeResult =
-+            NetworkPollContract::ProbeNow(descriptors, CopiedPollSocketIsStillValid);
-+        const int32_t result = nativeResult < 0 ? SocketResult(nativeResult, false) : nativeResult;
-+        WritePollResults(outBuf, descriptors);
-+        return result;
-+    }
-+    case IOCTL_SO_GETHOSTID:
-+        return static_cast<int32_t>(ntohl(ResolveDefaultInterfaceIp().s_addr));
-+    case IOCTL_SO_GETHOSTBYNAME:
-+        // Valid hostname lookups are installed through the deferred boundary.
-+        // This defensive path handles only a malformed/unroutable entry call and
-+        // must never invoke the host resolver on the guest scheduler thread.
-+        NetFail("SO_GETHOSTBYNAME took the direct path (deferred boundary bypassed); "
-+                "name resolution failed");
-+        return -1;
-+    case IOCTL_SO_GETLASTERROR:
-+        return g_lastSocketError;
-+    case IOCTL_SO_INETATON:
-+        return HandleInetAton(inBuf, inLen, outBuf, outLen);
-+    case IOCTL_SO_INETPTON:
-+        return HandleInetPton(inBuf, inLen, outBuf, outLen);
-+    case IOCTL_SO_INETNTOP: {
-+        if (!inBuf || !outBuf || inLen < 12) return -SO_EINVAL;
-+        char text[32]{};
-+        std::snprintf(text, sizeof(text), "%u.%u.%u.%u", Memory::Read8(inBuf + 8), Memory::Read8(inBuf + 9),
-+                      Memory::Read8(inBuf + 10), Memory::Read8(inBuf + 11));
-+        const uint32_t size = std::min<uint32_t>(outLen ? outLen - 1 : 0, static_cast<uint32_t>(std::strlen(text)));
-+        CopyToGuest(outBuf, text, size);
-+        Memory::Write8(outBuf + size, 0);
-+        return 0;
-+    }
-+    default:
-+        // SO_ACCEPT (cmd 1) has no handler and lands here too.
-+        return -SO_EINVAL;
-+    }
-+}
-+
-+static int32_t HandleGetInterfaceOpt(const std::vector<IoVector>& in, const std::vector<IoVector>& out) {
-+    if (in.empty() || out.empty() || in[0].size < 8) {
-+        return -SO_EINVAL;
-+    }
-+    const uint32_t param = Memory::Read32(in[0].address);
-+    const uint32_t opt = Memory::Read32(in[0].address + 4);
-+    uint32_t offset = 0;
-+    if (!out.empty() && out[0].size >= 8) {
-+        offset = Memory::Read32(out[0].address + 4);
-+    }
-+
-+    switch (opt) {
-+    case 0xb003:
-+        Memory::Write32(out[0].address, 0x08080808);
-+        if (out[0].size >= 8) {
-+            Memory::Write32(out[0].address + 4, 0x08080404);
-+        }
-+        return 0;
-+    case 0x1003:
-+        Memory::Write32(out[0].address, 0);
-+        return 0;
-+    case 0x1004: {
-+        const std::array<uint8_t, 6>& mac = RuntimeMacAddress();
-+        CopyToGuest(out[0].address, mac.data(), std::min<uint32_t>(out[0].size, mac.size()));
-+        return 0;
-+    }
-+    case 0x1005:
-+        Memory::Write32(out[0].address, 1);
-+        return 0;
-+    case 0x3001:
-+        Memory::Write32(out[0].address, 0x10);
-+        return 0;
-+    case 0x4002:
-+        Memory::Write32(out[0].address, 1);
-+        return 0;
-+    case 0x4003: {
-+        if (out.size() > 1 && out[1].address) {
-+            Memory::Write32(out[1].address, 0x0C);
-+        }
-+        const uint32_t hostOrderIp = ntohl(ResolveDefaultInterfaceIp().s_addr);
-+        Memory::Write32(out[0].address, hostOrderIp);
-+        if (out[0].size >= 12) {
-+            Memory::Write32(out[0].address + 4, 0xFFFFFF00);
-+            Memory::Write32(out[0].address + 8, (hostOrderIp & 0xFFFFFF00) | 0xFF);
-+        }
-+        return 0;
-+    }
-+    case 0x4005:
-+        Memory::Write32(out[0].address, 0x20);
-+        return 0;
-+    case 0x4006:
-+        if (out[0].size >= offset + 24) {
-+            Memory::Write32(out[0].address + offset, 0);
-+            Memory::Write32(out[0].address + offset + 4, 0);
-+            Memory::Write32(out[0].address + offset + 8, 0);
-+            Memory::Write32(out[0].address + offset + 12, 1);
-+            Memory::Write64(out[0].address + offset + 16, 0);
-+            offset += 24;
-+        }
-+        if (out.size() > 1 && out[1].address) {
-+            Memory::Write32(out[1].address, offset);
-+        }
-+        return 0;
-+    case 0x6003:
-+    case 0x600a:
-+    case 0x600c:
-+        Memory::Write32(out[0].address, 0x80);
-+        return 0;
-+    case 0xb002:
-+        Memory::Write32(out[0].address, 2);
-+        return 0;
-+    default:
-+        Memory::Write32(out[0].address, 0);
-+        return 0;
-+    }
-+}
-+
-+int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const std::vector<IoVector>& out) {
-+    switch (cmd) {
-+    case IOCTLV_SO_STARTUP:
-+        EnsureSocketRuntime();
-+        return 0;
-+    case IOCTLV_SO_CLEANUP:
-+        CleanupAllWiiSockets();
-+        return 0;
-+    case IOCTLV_SO_GETINTERFACEOPT:
-+        return HandleGetInterfaceOpt(in, out);
-+    case IOCTLV_SO_SETINTERFACEOPT:
-+        return 0;
-+    case IOCTLV_SO_GETADDRINFO:
-+        // As with SO_GETHOSTBYNAME: resolution belongs to the deferred boundary.
-+        NetFail("SO_GETADDRINFO took the direct path (deferred boundary bypassed); "
-+                "name resolution failed");
-+        return SO_ERROR_HOST_NOT_FOUND;
-+    case IOCTLV_SO_SENDTO: {
-+        if (in.size() < 2) return -SO_EINVAL;
-+        const uint32_t fd = Memory::Read32(in[1].address);
-+        WiiSocket* s = GetWiiSocket(fd);
-+        if (!s) return -SO_EBADF;
-+        // Dolphin: "send/sendto only handles MSG_OOB" - flags &= SO_MSG_OOB
-+        // (IOS/Network/Socket.cpp:606-607). SO_MSG_PEEK (0x02) is a receive-only
-+        // flag; forwarding it to sendto() makes Winsock reject the whole call.
-+        uint32_t flags = Memory::Read32(in[1].address + 4) & 0x01;
-+        const uint32_t hasDest = Memory::Read32(in[1].address + 8);
-+        sockaddr_in dest{};
-+        sockaddr* destPtr = nullptr;
-+        socklen_t destLen = 0;
-+        if (hasDest) {
-+            dest = ReadWiiSockAddr(in[1].address + 0x0C);
-+            destPtr = reinterpret_cast<sockaddr*>(&dest);
-+            destLen = sizeof(dest);
-+        }
-+        const auto* data = Memory::GetPointer(in[0].address, in[0].size);
-+        std::vector<uint8_t> patched;
-+        const NasSslWriteAction nasAction = !destPtr
-+            ? PreparePlainNasTcpWrite(*s, data, in[0].size, patched)
-+            : NasSslWriteAction::PassThrough;
-+        if (nasAction == NasSslWriteAction::Buffered) {
-+            return static_cast<int32_t>(in[0].size);
-+        }
-+
-+        const bool patchedWrite = nasAction == NasSslWriteAction::Ready;
-+        const uint8_t* sendData = patchedWrite ? patched.data() : data;
-+        const uint32_t sendSize = patchedWrite ? static_cast<uint32_t>(patched.size()) : in[0].size;
-+        const int ret = sendto(s->native, reinterpret_cast<const char*>(sendData), static_cast<int>(sendSize),
-+                               static_cast<int>(flags), destPtr, destLen);
-+        const int hostError = ret < 0 ? NativeLastError() : 0;
-+        int32_t result = SocketResult(ret);
-+        if (patchedWrite && ret == static_cast<int>(sendSize)) {
-+            result = static_cast<int32_t>(in[0].size);
-+        }
-+        // A blocked send is routine; anything else aborts the connection, and
-+        // the SDK retries it, so only a change of error is reported.
-+        if (ret < 0 && result != -SO_EAGAIN && result != s->lastLoggedSendError) {
-+            s->lastLoggedSendError = result;
-+            NetFail("send failed fd=%u size=%u host=%d wii=%d", fd, sendSize, hostError, result);
-+        }
-+        return result;
-+    }
-+    case IOCTLV_SO_RECVFROM: {
++        // The login server says why (kick, ban, old version) and hangs up at once. The game sends before it
++        // reads, so it would only see a lost connection (61010): let it read that message first.
++        char unread;
++        if (ret < 0 && s->type == SOCK_STREAM && s->nonblocking && recv(s->native, &unread, 1, MSG_PEEK) > 0) {
++            result = g_lastSocketError = -SO_EAGAIN;
+         }
+         return result;
+     }
++    case IOCTLV_SO_RECVFROM:
++        // Blocking stream receives wait on the guest scheduler (Network_HLE_StartIoctlv*).
 +        if (in.empty() || out.empty()) return -SO_EINVAL;
-+        const uint32_t fd = Memory::Read32(in[0].address);
-+        WiiSocket* s = GetWiiSocket(fd);
-+        if (!s) return -SO_EBADF;
-+        const uint32_t rawFlags = Memory::Read32(in[0].address + 4);
-+        uint32_t flags = rawFlags & 0x03;
-+        const bool forceNonBlock = (rawFlags & 0x04u) != 0;
-+        char* guestData = reinterpret_cast<char*>(Memory::GetPointer(out[0].address, out[0].size));
-+#if defined(__SWITCH__)
-+        // Horizon's bsd service cannot write into the guest-RAM alias mapping (recv returned
-+        // EFAULT, errno 14, and Retro WFC reported error 20100): receive into ordinary heap
-+        // memory and copy into the guest buffer.
-+        thread_local std::vector<char> recvBounce;
-+        if (recvBounce.size() < out[0].size) recvBounce.resize(out[0].size);
-+        char* data = guestData ? recvBounce.data() : nullptr;
-+#else
-+        char* data = guestData;
-+#endif
-+        sockaddr_in from{};
-+        socklen_t fromLen = sizeof(from);
-+        sockaddr* fromPtr = out.size() > 1 && out[1].address && out[1].size >= 8 ? reinterpret_cast<sockaddr*>(&from) : nullptr;
-+        int ret = 0;
-+
-+        ret = recvfrom(s->native, data, static_cast<int>(out[0].size), static_cast<int>(flags), fromPtr,
-+                       fromPtr ? &fromLen : nullptr);
-+        int nativeErr = ret < 0 ? NativeLastError() : 0;
-+        // Nonblocking sockets get -SO_EAGAIN immediately (Dolphin's retry predicate
-+        // short-circuits on nonBlock/forceNonBlock, IOS/Network/Socket.cpp:715-718);
-+        // waiting here anyway stalled the whole emulation thread on every empty read.
-+        constexpr int kStreamRecvWaitMs = 250;
-+        const int streamWaitMs = (forceNonBlock || s->nonblocking) ? 0 : kStreamRecvWaitMs;
-+        const bool waited = ret < 0 && !fromPtr && s->type == SOCK_STREAM &&
-+            IsWouldBlockError(nativeErr) && WaitForReadable(s->native, streamWaitMs);
-+        if (waited) {
-+            ret = recvfrom(s->native, data, static_cast<int>(out[0].size), static_cast<int>(flags), nullptr,
-+                           nullptr);
-+            // WaitForReadable also returns true for POLLERR/POLLHUP, so the retry
-+            // is where a reset connection surfaces; the first call's would-block
-+            // error must not be reused or the guest retries that socket forever.
-+            nativeErr = ret < 0 ? NativeLastError() : 0;
-+        }
-+
-+#if defined(__SWITCH__)
-+        if (ret > 0 && guestData) {
-+            std::memcpy(guestData, data, static_cast<size_t>(ret));
-+        }
-+#endif
-+        if (ret >= 0 && fromPtr) {
-+            WriteWiiSockAddr(out[1].address, from, static_cast<uint32_t>(fromLen));
-+        }
-+        const int32_t result = ret >= 0 ? SocketResult(ret) : SocketErrorResult(nativeErr);
-+        if (ret < 0 && result != -SO_EAGAIN && result != s->lastLoggedRecvError) {
-+            s->lastLoggedRecvError = result;
-+            NetFail("recv failed fd=%u host=%d wii=%d", fd, nativeErr, result);
-+        }
-+        return result;
-+    }
-+    default:
-+        return -SO_EINVAL;
-+    }
-+}
-+
-+}  // namespace NetworkHle
++        return ReceiveNow(Memory::Read32(in[0].address), Memory::Read32(in[0].address + 4), out[0],
++                          out.size() > 1 ? out[1] : IoVector{});
+     default:
+         return -SO_EINVAL;
+     }
 diff --git a/runtime/src/hle/net/network_ssl.cpp b/runtime/src/hle/net/network_ssl.cpp
 --- a/runtime/src/hle/net/network_ssl.cpp
 +++ b/runtime/src/hle/net/network_ssl.cpp
-@@ -1,733 +1,968 @@
+@@ -1,733 +1,969 @@
 -#include "network_internal.h"
 -
 -namespace NetworkHle {
@@ -4333,6 +4022,7 @@ diff --git a/runtime/src/hle/net/network_ssl.cpp b/runtime/src/hle/net/network_s
 +#endif
 +        ssl.socketFd = socketFd;
 +        ssl.native = socket->native;
++        socket->retryUntil = {};  // from here on the session belongs to this one connection
 +        ssl.plaintextWfc = false;
 +        socket->nonblocking = false;
 +        SetNonBlocking(socket->native, false);

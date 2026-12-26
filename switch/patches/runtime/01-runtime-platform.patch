@@ -397,7 +397,7 @@ diff --git a/runtime/src/dynamic_aspect.cpp b/runtime/src/dynamic_aspect.cpp
 diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 --- a/runtime/src/hle/vi.cpp
 +++ b/runtime/src/hle/vi.cpp
-@@ -1,962 +1,1075 @@
+@@ -1,962 +1,1080 @@
 -#include "hle_stubs.h"
 -#include "memory.h"
 -#include "abi_bridge.h"
@@ -1866,6 +1866,10 @@ diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 +    OS_HLE_EndDeferredGuestCallbacks();
 +}
 +
++namespace OsHleInternal {
++Clock::time_point NextSleeperBefore(Clock::time_point limit);  // os_sleep.cpp
++}
++
 +void VI_HLE_WaitForNextRetracePoll() {
 +    Clock::time_point retraceDeadline;
 +    {
@@ -1882,14 +1886,15 @@ diff --git a/runtime/src/hle/vi.cpp b/runtime/src/hle/vi.cpp
 +    // deadline is farther away. The high-resolution wait removes the 1 ms
 +    // scheduler overshoot when retrace is the next event.
 +    const bool retraceIsNext = retraceDeadline <= now + 1ms;
++    // Online, the game's main loop sleeps for 0.5 ms every frame so its network threads can run. With nothing else
++    // to run that took this whole slice (from KartPad).
++    const auto until = OsHleInternal::NextSleeperBefore(retraceIsNext ? retraceDeadline : now + 1ms);
 +#if defined(__SWITCH__)
 +    // On Switch, Horizon timer quantum is ~1-2ms; sleeping for <= 1.5ms always
 +    // overshoots and starves the guest frame loop. Always finish with spin on Switch.
-+    SleepPreciselyUntil(retraceIsNext ? retraceDeadline : now + 1ms, true,
-+                        kFinalSpinWindow);
++    SleepPreciselyUntil(until, true, kFinalSpinWindow);
 +#else
-+    SleepPreciselyUntil(retraceIsNext ? retraceDeadline : now + 1ms, retraceIsNext,
-+                        kFinalSpinWindow);
++    SleepPreciselyUntil(until, retraceIsNext, kFinalSpinWindow);
 +#endif
 +}
 +
