@@ -16,7 +16,7 @@ namespace mkw {
 
 inline constexpr const char* kLauncherTitle = "MKW Launcher";
 inline constexpr const char* kLauncherAuthor = "kawaii";
-inline constexpr const char* kLauncherVersion = "0.6.2";  // the KartPadNX release; CMakeLists.txt LAUNCHER_VERSION too
+inline constexpr const char* kLauncherVersion = "0.6.3";  // the KartPadNX release; CMakeLists.txt LAUNCHER_VERSION too
 
 inline constexpr const char* kLauncherNroPath = "sdmc:/switch/mkw-launcher.nro";
 inline constexpr const char* kLauncherDir = "sdmc:/switch/mkw-launcher";

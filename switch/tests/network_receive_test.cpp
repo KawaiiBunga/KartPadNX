@@ -14,10 +14,20 @@ int CountedLookup(const char* node, const char* service, const addrinfo* hints, 
 #include <csignal>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <tuple>
 
 using namespace NetworkHle;
 using NetworkDeferredContract::StartDisposition;
+
+// Behind std::chrono::steady_clock, so that a test can let time pass faster.
+int clockSpeed = 1;
+extern "C" int clock_gettime(clockid_t id, timespec* now) noexcept {
+    const int result = static_cast<int>(syscall(SYS_clock_gettime, id, now));
+    const int64_t time = (now->tv_sec * 1000000000LL + now->tv_nsec) * clockSpeed;
+    *now = {time / 1000000000, time % 1000000000};
+    return result;
+}
 
 namespace {
 constexpr uint32_t kBase = 0x80000000u, kIn = kBase + 0x1000u, kVectors = kBase + 0x1100u, kThread = kBase + 0x2000u,
@@ -247,15 +257,16 @@ void Reconnects() {
         Client c(29900);
         const int mute = accept(listener, nullptr, nullptr);
         Check(c.Events() == 8 && c.Read() == -SO_EAGAIN, "connected, no greeting yet");
-        g_sockets[c.guest].quietSince -= std::chrono::milliseconds(4900);
-        Check(c.Read() == -SO_EAGAIN && c.Events() == 8, "a slow one gets five seconds");
+        g_sockets[c.guest].quietSince -= std::chrono::milliseconds(900);
+        Check(c.Read() == -SO_EAGAIN && c.Events() == 8, "a slow one gets a second");
         g_sockets[c.guest].quietSince -= std::chrono::milliseconds(200);
         Check(c.Read() == -SO_EAGAIN && c.Events() == 0, "then the game sees a connection still being made");
         const int server = accept(listener, nullptr, nullptr);
         char none;
         Check(c.Events() == 8 && recv(mute, &none, 1, 0) == 0, "a new one takes its place");
-        g_sockets[c.guest].quietSince -= std::chrono::milliseconds(9900);
-        Check(c.Read() == -SO_EAGAIN && c.Events() == 8, "and gets ten");
+        g_sockets[c.guest].retries = 4;
+        g_sockets[c.guest].quietSince -= std::chrono::milliseconds(2900);
+        Check(c.Read() == -SO_EAGAIN && c.Events() == 8, "the fifth gets three");
         g_sockets[c.guest].quietSince -= std::chrono::seconds(60);
         g_sockets[c.guest].retryUntil = std::chrono::steady_clock::now();
         Check(c.Read() == -SO_EAGAIN && c.Events() == 8, "when the time is up the last one stays");
@@ -271,11 +282,11 @@ void Reconnects() {
         const int listener = Listen(29901, 0);  // room for one: the next connections get no reply
         const Client first(29901), c(29901);
         usleep(20000);
-        g_sockets[c.guest].quietSince -= std::chrono::milliseconds(4900);
+        g_sockets[c.guest].quietSince -= std::chrono::milliseconds(900);
         Check(c.Events() == 0, "still connecting");
         close(accept(listener, nullptr, nullptr));
         g_sockets[c.guest].quietSince -= std::chrono::milliseconds(200);
-        Check(c.Events() == 0 && c.Events() == 0, "after five seconds the game sees no difference");
+        Check(c.Events() == 0 && c.Events() == 0, "after a second the game sees no difference");
         // At once: the first attempt would only ask again after a second.
         Check(poll(std::array{pollfd{listener, POLLIN, 0}}.data(), 1, 300) == 1, "but a new connection is made");
         const int server = accept(listener, nullptr, nullptr);
@@ -298,13 +309,13 @@ void Reconnects() {
             Check(SendOne(c.guest, 8) == 8, "the request goes out");
             usleep(20000);
             Check(Receive1(mute) == "request2" && c.Read() == -SO_EAGAIN && c.Events() == 8, "and arrives, no answer yet");
-            g_sockets[c.guest].quietSince -= std::chrono::seconds(6);
+            g_sockets[c.guest].quietSince -= std::chrono::milliseconds(1100);
             c.Read();  // the game only reads here, it doesn't poll
             c.Read();
             const int server = accept(listener, nullptr, nullptr);
             c.Read();
             usleep(20000);
-            Check(Receive1(server) == "request2", "after five seconds a new connection gets the request");
+            Check(Receive1(server) == "request2", "after a second a new connection gets the request");
             send(server, "found", 5, 0);
             usleep(20000);
             Check(c.Read() == 5 && DataIs("found"), "and its answer arrives");
@@ -500,8 +511,8 @@ void WaitingRequests() {
         w.Send(text);
         Receive r(w);
         Check(r.Waiting() && Receive1(w.server) == text, "it arrives, no answer yet");
-        g_sockets[w.guest].quietSince -= std::chrono::seconds(6);
-        Check(r.Waiting(), "five seconds later the game still waits");
+        g_sockets[w.guest].quietSince -= std::chrono::milliseconds(1100);
+        Check(r.Waiting(), "a second later the game still waits");
         if (twice) {
             w.Next();
             Check(Receive1(w.server) == text, "a new connection gets the request");
@@ -546,6 +557,41 @@ void WaitingRequests() {
     Check(poll(std::array{pollfd{w.listener, POLLIN, 0}}.data(), 1, 50) == 0, "and nothing connects again");
 }
 
+// How often a server that never answers is asked, start to end.
+void Unanswered() {
+    clockSpeed = 10;
+    using Seconds = std::chrono::duration<double>;
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto connections = [](int listener, auto waiting) {
+        std::vector<int> servers;
+        while (waiting()) {
+            if (poll(std::array{pollfd{listener, POLLIN, 0}}.data(), 1, 1) == 1) servers.push_back(accept(listener, nullptr, nullptr));
+        }
+        for (const int server : servers) close(server);
+        return servers.size();
+    };
+    {
+        auto start = now();
+        Waiter w(28080);
+        w.Send("POST /ac HTTP/1.1");
+        Receive r(w);
+        const auto more = connections(w.listener, [&] { return r.Waiting(); });
+        const double took = Seconds(now() - start).count();
+        std::printf("-- a web login that is never answered: %zu connections in %.1f s\n", 1 + more, took);
+        Check(r.Returned(-SO_EAGAIN) && more == 6, "the game learns of it after seven connections");
+        Check(took < 29, "soon enough to try again itself, which it doesn't after 30 s");
+    }
+    {
+        const int listener = Listen(29900);
+        const Client c(29900);
+        const auto start = now();
+        const auto all = connections(listener, [&] { return c.Read(), now() - start < Seconds(25); });
+        std::printf("-- a login server that never greets: %zu connections\n", all);
+        Check(all == 8, "it is asked eight times in 20 s");
+        close(listener);
+    }
+}
+
 void Lookups() {
     std::printf("-- name lookups\n");
     for (const auto& [failures, error, tries, found] : {std::tuple{2, EAI_AGAIN, 3, true}, {1, EAI_NONAME, 1, false}}) {
@@ -568,7 +614,7 @@ int main(int, char** argv) {
     LookedUp("nas.play.rwfc.net", INADDR_LOOPBACK);
     const std::string_view part = argv[1];
     if (part != "receives") {
-        part == "reconnects" ? Reconnects() : WaitingRequests();
+        part == "reconnects" ? Reconnects() : part == "waiting" ? WaitingRequests() : Unanswered();
         return 0;
     }
 

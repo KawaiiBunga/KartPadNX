@@ -44,7 +44,7 @@ pkg_check_modules(DEPS REQUIRED
 # Application metadata
 set(LAUNCHER_TITLE "MKW Launcher")
 set(LAUNCHER_AUTHOR "kawaii")
-set(LAUNCHER_VERSION "0.6.2")  # also mkw::kLauncherVersion (include/mkw/services.h)
+set(LAUNCHER_VERSION "0.6.3")  # also mkw::kLauncherVersion (include/mkw/services.h)
 set(LAUNCHER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.jpg")
 
 if(NOT EXISTS "${LAUNCHER_ICON}")

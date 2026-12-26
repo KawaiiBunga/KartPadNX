@@ -1,7 +1,7 @@
 diff --git a/runtime/src/hle/net/network_core.cpp b/runtime/src/hle/net/network_core.cpp
 --- a/runtime/src/hle/net/network_core.cpp
 +++ b/runtime/src/hle/net/network_core.cpp
-@@ -1,751 +1,928 @@
+@@ -1,751 +1,930 @@
 -#include "network_internal.h"
 -
 -#include "console_identity.h"
@@ -1380,12 +1380,14 @@ diff --git a/runtime/src/hle/net/network_core.cpp b/runtime/src/hle/net/network_
 +int ConnectWiiSocket(WiiSocket& socket, const sockaddr_in& peer) {
 +    // What going online needs, not the pages Retro Rewind shows (another host): the login waits while they load.
 +    const uint16_t port = ntohs(peer.sin_port);
-+    const bool needed = port == 29900 || port == 29901 || port == 28910 ||
-+                        ntohl(peer.sin_addr.s_addr) == g_webLoginAddress;
++    const bool gameServer = port == 29900 || port == 29901 || port == 28910;
++    const bool needed = gameServer || ntohl(peer.sin_addr.s_addr) == g_webLoginAddress;
 +    // Only the first connect() on a socket: the SDK may call it again to see whether it is done.
 +    if (needed && socket.type == SOCK_STREAM && socket.peerAddr.sin_port == 0) {
 +        socket.quietSince = std::chrono::steady_clock::now();
-+        socket.retryUntil = socket.quietSince + std::chrono::seconds(20);
++        // The game repeats a failed web login twice, but gives up on one that takes 30 s, and the last connection
++        // may take 15.
++        socket.retryUntil = socket.quietSince + std::chrono::seconds(gameServer ? 20 : 15);
 +    }
 +    socket.peerAddr = peer;
 +    return ConnectNative(socket.native, peer);
@@ -1411,7 +1413,7 @@ diff --git a/runtime/src/hle/net/network_core.cpp b/runtime/src/hle/net/network_
 +        // The login server greets at once, the others answer a request. Each new connection gets more time, in case
 +        // the server is only slow.
 +        const bool silent = quiet && (!open || port == 29900 || !socket.unanswered.empty()) && now < socket.retryUntil &&
-+                            now - socket.quietSince > std::chrono::seconds(5) * (socket.retries + 1);
++                            now - socket.quietSince > std::chrono::seconds(1 + socket.retries / 2);
 +        if (!open && !silent) {
 +            return socket.reconnecting && now < socket.retryUntil;
 +        }

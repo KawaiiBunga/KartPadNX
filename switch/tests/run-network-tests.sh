@@ -18,11 +18,11 @@ for job in $(jobs -p); do wait "$job"; done
 clang++ ./*.o -o network_receive_test
 # Each part in a network of its own: WSL's mirrored one drops connections it should refuse, and shares its ports with
 # Windows.
-for part in receives reconnects waiting; do
+for part in receives reconnects waiting unanswered; do
   unshare -rn sh -c "ip link set lo up && exec ./network_receive_test $part" >$part 2>log-$part &
 done
 for job in $(jobs -p); do wait "$job" || failed=1; done
-cat receives reconnects waiting log-*
+cat receives reconnects waiting unanswered log-*
 [ -z "${failed-}" ]
 cat log-* >log
 grep -q 'login server: .*test refusal' "$out/log" && grep -q 'closed by the server' "$out/log" &&
