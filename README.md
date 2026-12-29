@@ -24,7 +24,7 @@ Then build it one of two ways. Both give you the same SD card files.
 2. Leave **Include Retro Rewind** ticked if you want it, confirm the disc is yours, and click
    **Upload and build**. The build runs on the maintainer's PC; you can close the tab and come
    back.
-3. Download the zip (about 6 GB), unzip it, and copy everything inside to the root of your SD
+3. Download the zip (about 5 GB), unzip it, and copy everything inside to the root of your SD
    card.
 
 The builder only works while the maintainer's PC is on; the page says when it's offline. Your

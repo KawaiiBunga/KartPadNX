@@ -183,7 +183,13 @@ def _request(url, headers=None, unredirected=None, byte_range=None):
         req.add_unredirected_header(k, v)
     if byte_range:
         req.add_header('Range', 'bytes=%d-%d' % byte_range)
-    return urllib.request.urlopen(req, timeout=60)
+    for left in reversed(range(12)):
+        try:
+            return urllib.request.urlopen(req, timeout=60)
+        except ConnectionError:   # Retro WFC's server often accepts a connection, then drops it unanswered
+            if not left:
+                raise
+            time.sleep(1)
 
 
 def _ranged_download(url, part, size, label):
@@ -912,7 +918,14 @@ def rr_inputs(run, spec):
     if sha256_file(code) != spec['code_pul_sha256']:
         raise Failure('Retro Rewind Code.pul does not match the pinned version')
     payload = work / 'payload.RMCPD00.bin'
-    download(spec['payload_url'], payload, label='Retro-WFC payload')
+    kept = run.t.dl / payload.name
+    try:
+        download(spec['payload_url'], payload, label='Retro-WFC payload')
+    except OSError as e:   # Retro WFC's server is away: the last one that passed the check below
+        if not kept.is_file():
+            raise
+        log(f'Retro-WFC payload: {e}; using the last copy')
+        shutil.copyfile(kept, payload)
     sys.path.insert(0, str(run.ws / 'ref/kartpad-main/builder'))
     from kartpad_builder.retro_rewind import validate_rwfc_payload
     prov = {'url': spec['payload_url'], 'bytes': payload.stat().st_size, 'sha256': sha256_file(payload)}
@@ -920,6 +933,7 @@ def rr_inputs(run, spec):
         validate_rwfc_payload(payload, prov)
     except Exception as e:
         raise Failure(f'Retro-WFC payload check failed: {e}')
+    shutil.copyfile(payload, kept)
     (work / 'payload-provenance.json').write_text(json.dumps(prov, indent=2), encoding='utf-8')
     return pack, code, payload
 

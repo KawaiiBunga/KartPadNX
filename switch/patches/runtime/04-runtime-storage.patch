@@ -3680,6 +3680,55 @@ diff --git a/runtime/src/hle/storage/nand_internal.h b/runtime/src/hle/storage/n
  bool SeedFaceLibResource(const std::string& hostPath);
  bool IsFaceLibResourcePath(const char* path);
  
+diff --git a/runtime/src/hle/storage/nand_isfs.cpp b/runtime/src/hle/storage/nand_isfs.cpp
+--- a/runtime/src/hle/storage/nand_isfs.cpp
++++ b/runtime/src/hle/storage/nand_isfs.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "runtime_log.h"
+ 
++#include <thread>
++
+ extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx);
+ 
+ // ============================================================================
+@@ -711,13 +713,25 @@
+     return frame;
+ }
+ 
+-static void FinishDeferredIosWait(CpuContext* ctx, uint32_t oldStack, uint64_t token) {
++static void FinishDeferredIosWait(CpuContext* ctx, uint32_t oldStack, uint32_t waitQueue, uint64_t token) {
+     int32_t result = -101;
+-    if (!Network_HLE_TakeSyncResult(token, &result)) {
++    bool taken = Network_HLE_TakeSyncResult(token, &result);
++    // Woken before the answer (the thread could not be parked): wait for it here, or the game takes the error for
++    // a lost connection (KartPad's fix). The longest network wait is 15 s.
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(16);
++    while (!taken && std::chrono::steady_clock::now() < deadline) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        Network_HLE_ProcessCompletions(ctx);
++        taken = Network_HLE_TakeSyncResult(token, &result);
++    }
++    if (!taken) {
+         RT_LOGF(RT_TAG_NAND,
+                      "deferred network waiter resumed without result token=%llu\n",
+                      static_cast<unsigned long long>(token));
+     }
++    if (waitQueue != 0) {
++        Memory::Write64(waitQueue + 8u, 0);  // a later answer must not find this frame
++    }
+     ctx->gpr[1] = oldStack;
+     ctx->gpr[3] = static_cast<uint32_t>(result);
+ }
+@@ -733,7 +747,7 @@
+         ctx->gpr[1] = frame.newStack;
+         ctx->gpr[3] = frame.waitQueue;
+         OSSleepThread_HLE_801aa9b8(ctx);
+-        FinishDeferredIosWait(ctx, frame.oldStack, deferred.token);
++        FinishDeferredIosWait(ctx, frame.oldStack, frame.waitQueue, deferred.token);
+         return true;
+     }
+     if (deferred.disposition == NetworkDeferredContract::StartDisposition::ImmediateResult) {
 diff --git a/runtime/src/hle/storage/riivolution.cpp b/runtime/src/hle/storage/riivolution.cpp
 --- a/runtime/src/hle/storage/riivolution.cpp
 +++ b/runtime/src/hle/storage/riivolution.cpp

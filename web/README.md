@@ -46,7 +46,8 @@ site then shows "Closed".
 
 Needs: `aio\out\python` and `aio\out\obj\nxshim.exe` (run `aio\release.ps1` once), the GitHub CLI
 logged in (`gh auth login`), and about 80 GB free in the work folder (`private\web-builder`: the
-shared build cache, ~6.5 GB per finished build for 24 hours, uploads in progress). With
+shared build cache, finished builds for 24 hours, uploads in progress). Files that finished builds
+have in common are stored once, so each one after the first takes megabytes. With
 `iso\RMCP01.wbfs` present it prebuilds each new release and Retro Rewind with your disc, so the
 first player after an update doesn't wait an hour. Logs: `private\web-builder\server.log` and
 `tunnel.log`.

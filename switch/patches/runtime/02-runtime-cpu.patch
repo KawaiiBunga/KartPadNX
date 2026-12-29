@@ -8,7 +8,7 @@ diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
 -    if (GuestFlat::gFlatGuestBase != nullptr && Memory::Contains(addr, length)) {
 -        return GuestFlat::gFlatGuestBase + addr;
 +    if (uint8_t* const flatBase = GuestFlat::LiveFlatGuestBase();
-+        flatBase != nullptr && Memory::Contains(addr, length)) {
++        flatBase != nullptr && !TryResolveRegion(addr, length) && Memory::Contains(addr, length)) {
 +        return flatBase + addr;
      }
  #endif
