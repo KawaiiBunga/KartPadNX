@@ -184,6 +184,7 @@ struct LauncherSettings {
     // Game video (Config.toml [video])
     bool showFps = true;     // show_fps
     bool widescreen = true;  // widescreen
+    int gameLanguage = 1;
 };
 
 class SettingsService {

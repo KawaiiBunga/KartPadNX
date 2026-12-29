@@ -53,10 +53,12 @@ int main() {
     mkw::LauncherSettings s;
     s.mods[1] = {"HD Textures", "Say \"Hi\"", "Deleted Mod"};
     s.knownMods = mods;
+    s.gameLanguage = 3;
     Expect(mkw::Settings().Save(s), "Save writes both files");
     mkw::LauncherSettings loaded;
     mkw::Settings().Load(loaded);
     Expect(loaded.mods[1].size() == 3 && loaded.mods[0].empty(), "mods round-trip through config.json per game");
+    Expect(loaded.gameLanguage == 3, "the game language round-trips through Config.toml");
 
     fs::create_directories(std::string(mkw::kModsDir) + "/Dropped In");
     mkw::LauncherSettings later;

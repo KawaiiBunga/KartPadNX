@@ -6350,3 +6350,21 @@ diff --git a/runtime/include/wii_es_crypto.h b/runtime/include/wii_es_crypto.h
          throw std::invalid_argument("Wii ES private key is outside the sect233r1 subgroup");
      }
  
+diff --git a/runtime/src/hle/sc.cpp b/runtime/src/hle/sc.cpp
+--- a/runtime/src/hle/sc.cpp
++++ b/runtime/src/hle/sc.cpp
+@@ -38,6 +38,14 @@
+ 
+ PPC_NATIVE_OVERRIDE(801B1BE4, SCGetAspectRatio_HLE, uint32_t, (), ());
+ 
++// 0x801B1D0C -> SCGetLanguage()
++extern "C" uint32_t SCGetLanguage_HLE()
++{
++    return RuntimeConfigFile::GameLanguage();
++}
++
++PPC_NATIVE_OVERRIDE(801B1D0C, SCGetLanguage_HLE, uint32_t, (), ());
++
+ // 0x801B1CAC -> SCGetEuRgb60Mode()
+ // Returns: 0 = PAL50, 1 = PAL60/RGB60
+ extern "C" uint32_t SCGetEuRgb60Mode_HLE()
