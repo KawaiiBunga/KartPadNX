@@ -8733,7 +8733,7 @@ diff --git a/runtime/include/perf_diag.h b/runtime/include/perf_diag.h
 diff --git a/runtime/include/runtime_config.h b/runtime/include/runtime_config.h
 --- a/runtime/include/runtime_config.h
 +++ b/runtime/include/runtime_config.h
-@@ -1,940 +1,957 @@
+@@ -1,940 +1,965 @@
 -#pragma once
 -
 -#include <algorithm>
@@ -9703,6 +9703,7 @@ diff --git a/runtime/include/runtime_config.h b/runtime/include/runtime_config.h
 +
 +struct RuntimeUserConfig {
 +    std::optional<bool> widescreen;
++    uint32_t gameLanguage = 1;  // SCGetLanguage: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian
 +    std::optional<int32_t> windowPosX;
 +    std::optional<int32_t> windowPosY;
 +    std::optional<uint32_t> windowWidth;
@@ -10037,6 +10038,9 @@ diff --git a/runtime/include/runtime_config.h b/runtime/include/runtime_config.h
 +    }
 +
 +    config.widescreen = FindConfigValue<bool>(document, "video", "widescreen");
++    if (auto value = FindConfigUint(document, "video", "language"); value && *value >= 1 && *value <= 5) {
++        config.gameLanguage = *value;
++    }
 +    config.windowPosX = FindConfigInt(document, "video", "window_x");
 +    config.windowPosY = FindConfigInt(document, "video", "window_y");
 +    if (auto value = FindConfigUint(document, "video", "window_width"); value && *value != 0) {
@@ -10383,6 +10387,10 @@ diff --git a/runtime/include/runtime_config.h b/runtime/include/runtime_config.h
 +
 +inline bool WidescreenEnabled(bool fallback = false) {
 +    return Get().widescreen.value_or(fallback);
++}
++
++inline uint32_t GameLanguage() {
++    return Get().gameLanguage;
 +}
 +
 +inline bool WindowPosition(int32_t& x, int32_t& y) {

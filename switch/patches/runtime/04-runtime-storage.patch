@@ -6353,20 +6353,14 @@ diff --git a/runtime/include/wii_es_crypto.h b/runtime/include/wii_es_crypto.h
 diff --git a/runtime/src/hle/sc.cpp b/runtime/src/hle/sc.cpp
 --- a/runtime/src/hle/sc.cpp
 +++ b/runtime/src/hle/sc.cpp
-@@ -38,6 +38,20 @@
+@@ -38,6 +38,14 @@
  
  PPC_NATIVE_OVERRIDE(801B1BE4, SCGetAspectRatio_HLE, uint32_t, (), ());
  
++// 0x801B1D0C -> SCGetLanguage()
 +extern "C" uint32_t SCGetLanguage_HLE()
 +{
-+    static const uint32_t language = [] {
-+        std::ifstream file(RuntimeConfigFile::ResolveConfigPath());
-+        for (std::string line; std::getline(file, line);) {
-+            if (line.starts_with("language = ")) return static_cast<uint32_t>(std::atoi(line.c_str() + 11));
-+        }
-+        return 1u;
-+    }();
-+    return language;
++    return RuntimeConfigFile::GameLanguage();
 +}
 +
 +PPC_NATIVE_OVERRIDE(801B1D0C, SCGetLanguage_HLE, uint32_t, (), ());
