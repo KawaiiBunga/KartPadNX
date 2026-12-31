@@ -469,9 +469,138 @@ no Maxwell compression, so every clear and every draw's colour/depth traffic was
   against 3.4-3.7: no gain, so both stay off. Late race frames 3.5% vs 4.5% is within the noise of
   different track stretches (and `gpu_timing 2`'s sampled frames are themselves late, one in 120).
   perf.cfg on the console is now `gpu_timing 1` only.
+## Status (2026-12-07): Eden at Switch speed, PGO refresh
+
+- **Eden Switch-speed mode** (patched Eden `src/core/arm/dynarmic/arm_dynarmic_64.cpp`, `private/emu/eden-kp.patch`):
+  `EDEN_KP_CPU_MIPS=N` (or per core `EDEN_KP_CPU_MIPS_C<n>`) turns on dynarmic's instruction counting in
+  multicore mode and makes each emulated core run about N guest instructions per microsecond: the JIT
+  returns every 25,000 instructions and the core waits for the host clock (idle gaps start a new window,
+  debt is capped at 2 ms). Eden runs KartPad's code ~2x faster than a 1020 MHz A57, so CPU-bound frames
+  never showed there. `eden-par.ps1 -CpuMips N` / `-CpuMipsCores 'c1=320,c0=650,c2=650'`.
+  - Calibration against console logs (`private/emu/tools/stage_summary.py`, ms per drawn frame): race
+    profile `c1=320,c0=650,c2=650` gives guest 11.1 (console 9.2-11.8), GX HLE 4.3 (3.8-6.1), GX worker 7.0
+    (5.1-6.8), frame worker 2.2 (3.3-4.3). One rate cannot fit every thread: instruction counting
+    over-charges high-IPC code (KartPad's native layout code in menus, memcpy, spin loops), so menus need
+    `c1=700` (guest 5.5 vs 4.4-4.7). The frame worker stays fast in Eden in both: on the console it writes
+    CPU-uncached GPU memory.
+  - Eden still overstates syscall costs (wakes, SDL calls): weigh profiles by the console's counts (e.g.
+    GX HLE wakes: console ~500-900/s, Eden ~2,400/s).
+- **PGO refresh `s2-rr`**: `s1-rr` (console rr-t6 2:1 + r1) merged with two Eden sessions on the training
+  build of the current sources (`rr-t8`): menus + Time Trials, and a Grand Prix with 11 CPU racers and the
+  kart accelerating (`runs/keys-train-gp.txt`). Functions without profile: 41 -> 1 (`main`).
+  Profraw in `private/pgo/rr-t8-eden-{tt,gp}.profraw`.
+- `get_present_aspect_ratio` on the Switch uses the per-thread cached window size (Aurora `window.cpp`):
+  `SDL_GetWindowSizeInPixels` went through SDL's property table, whose newlib rwlock unlock is a kernel call.
 - Menus at stock clocks still run ~48 FPS (frame p50 21 ms with every thread 23-39% busy): the frame-end
   `GXDrawDone` (`func_80219FB0`) serializes guest, GX HLE thread and GX worker, as the October doc found.
   Eden's menu profile (runs/gpu3-menuprof): 88% of the guest's waits are that call. Not changed here.
+- **The Eden A/B cannot judge PGO**: the throttle counts instructions, so a better layout or IPC does not show
+  (s2-rr vs s1-rr in `runs/ab-rr-gpu8-gp` / `ab-rr-gpu7-gp`: noise). PGO is judged on the console only.
+- **Where the menu frame goes (console hw-gpu7b, still open)**: the title/movie seconds run at 21.4 ms a frame
+  with every thread idle: guest 16%, GX HLE 23%, GX worker 14%, frame worker 8%. The guest waits ~950 ms/s
+  for the GX HLE thread, which is "busy" ~1080 ms/s but spends only ~20 ms/s in its worker syncs. So ~850 ms/s
+  of that thread is blocked somewhere that was never counted. It is not the GPU: the span is 9.1 ms a frame
+  at 307 MHz, frame-slot fence waits are 0.01 ms, acquire 2.55 ms. It is not EFB readbacks (no synchronous
+  readback caller) and not the deko lock (present acquire runs outside it). The suspects left are the
+  frame-worker joins: GXCopyDisp's DONE join on the HLE thread, end_frame's DONE join, the drains' SEALED
+  join. Eden does not reproduce it: there, done-wait and sealed-wait stay 0 in menus.
+- **New counters** (perf_diag `[stages]`, from rr-gpu9): `fw cyc=… seal/begin/prep/enc ms/s` is the frame
+  worker's own time per phase. `done-wait` / `sealed-wait ms/s n=` are the producers' waits on its DONE /
+  SEALED phases. `gpu-wait ms/s n=` is deko's blocking frame-slot fence waits (memory.cpp `slot_prewait`,
+  `frame_begin`). `acquire ms/s presents=` is the swapchain acquire time (device.cpp `frame_present`). The
+  next console menu run with `prof_menu_* / prof_roles 195` and `prof_inline.py … 7 --callers` names the
+  blocked call.
+- **Texture work**:
+  - A changed static texture source is hashed once, not twice (`gx.cpp` SourceDigest).
+  - A source that changes at every write (movie planes) is hashed twice per nine changes. After two changes
+    in a row, 7 writes count as changes unhashed, then one digest, then one compare. This is never stale,
+    since a skip only re-decodes.
+  - On deko3d, single-level I4/I8 textures upload as R8 and IA4/IA8 as RG8, sampled through a view swizzle
+    (`texture_convert.cpp` `compact_intensity_*`, perf.cfg `texture_compact_intensity`, default 1). That is
+    2-4x less decode output, upload and GPU memory. Palettes and mipped textures keep RGBA8 (arb_mip_check
+    reads RGBA8). I8/IA8 rows are copied with memcpy. Eden menus render the same (runs/prof-menu-gpu9).
+- **GX HLE thread, vertex state publish**: each raw-FIFO draw and lyt quad calls GXSetVtxDesc 26 times and
+  GXSetVtxAttrFmt up to 21 times (`gx_stream_common.h` PublishAuroraVtxState). Every call asked the
+  out-of-line `worker::enqueue_mode()`, then `fifo::in_display_list()`. That was ~8% of the thread's Eden
+  menu samples. `enqueue_mode` / `on_worker` are now inline (`gx_worker.hpp`; the flags moved to
+  `worker::detail`, constinit). The setters test the already-known "differs" flag before
+  `in_display_list()`. This changes the CFG of every caller, so 31 functions went stale against s2-rr
+  (`private/perf/pgo-stale-gpu9c.log`).
+- **PGO `s3-rr` / `s3-vanilla`** (now `private/pgo/current*`): s2 merged 1:1:1 with two Eden sessions on
+  training builds of the final sources. Profraw in `private/pgo/t9-eden`: RR menus + Time Trials and a
+  Grand Prix on rr-t9 (eden-par Inst 1, `runs/keys-train-a.txt` / `keys-train-gp.txt`); a vanilla race on
+  base-t9b (`run-eden.ps1` with `train-vanilla-keys.txt`) and a 2P race (`run-2p.ps1`). The vanilla race
+  must use run-eden (the main install). In eden-par's Inst 1 copy, the 4th A press at the title quit the
+  game. s2's .extbin/.order.ld are kept. The build reads profiles only from
+  `private/upstream-port/data/ws/private/pgo/` (copy the files there and set its `current*`). Against
+  rr-gpu10, only `main` lacks a profile (`private/perf/pgo-stale-gpu10.log`).
+- **Eden menu profile rr-gpu10 vs rr-gpu9** (`runs/prof-menu-gpu10b`, same keys, throttle and window;
+  the overlapped run `prof-menu-gpu10` doesn't count):
+  - Mean 54.1 vs 53.7 fps.
+  - GX HLE thread busy 30% vs 43%. `enqueue_mode` is gone; `GXSetVtxDesc` 1.6% vs 2.9%;
+    `HleFifoWriteGeneral` 2.6% vs 4.0%.
+  - Guest ring waits 12% vs 21%.
+  - On the GX worker, `convert_texture` fell from 4.4% to 2.1%, but 56% of the worker's `memcpy` was the
+    RawCopy decoder calling libc once per 8-byte tile row. Full rows now copy at a compile-time size
+    (`texture_convert.cpp` DecodeTiled).
+  - The remaining worker XXH3 is about half `cached_pipeline_state` (already live-stage only) and 40% the
+    source digest.
+  - Builds: rr-gpu11 / base-gpu11. In the gpu11 Eden menu run (`runs/prof-menu-gpu11`), worker `memcpy`
+    fell from 4.2% to 1.8%, texture conversion plus copy from 6.3% to 4.4%, and mean fps rose to 54.5.
+    Menus and the race rendered correctly.
+- **Menu stall found (hw-gpu11, `private/emu/tools/runs/hw-gpu11-menu`): the GPU started every frame late.**
+  - In the 46–52 fps menu seconds the chain is: guest ring wait 930 ms/s → HLE `done-wait` 830 ms/s → frame
+    worker `gpu-wait` 940 ms/s (slot fence from two frames back). Meanwhile the GPU timing span was only
+    11–13 ms per frame.
+  - deko3d's `dkQueueSubmitCommands` only queues work; the GPU sees it at a flush. Nothing flushed after the
+    frame worker's encode, so each frame's passes waited for the presenter's `dkQueuePresentImage` at
+    `presentAt` (VI boundary + 6.5 ms).
+  - Frame time ≈ GPU span + ~8 ms in every phase: 7.0 ms → 60 fps, 10.8 → 50.9, 11.2 → 52.8, 12.8 → 46.6.
+    The 1.5x races (8–10 ms) were right at the edge.
+  - Fix (rr-gpu12): `__wrap_wgpuQueueSubmit` flushes the queue after the submit. A/B with
+    `gpu_submit_kickoff 0`.
+  - **Correction (hw-gpu12, 2026-12-08): the "+8 ms" was a unit error.** The GPU timing reports are GPU
+    ticks, not ns (`dkTimestampToNs`: ×625/384); every GPU ms logged before rr-gpu14 is 1.63× too small.
+    Real spans: menus 12.8 → 20.8 ms (GPU-bound at 307 MHz, which is the 21.4 ms frame), races 9.6 → 15.6,
+    title 7.0 → 11.4. The kickoff still helped: hw-gpu12 races are steady 60 after the countdown; menus did
+    not move (GPU-bound). rr-gpu14 converts (`timing_read`, `draw_timing_read`) and times the present
+    acquire wait and present pass.
+- **Round 6: fast TEV for register inputs** (rr-gpu14, `gx/shader.cpp`, patch 09). The hot menu draws
+  (hw-gpu7 page 0x69: `fs=c7bd1b57`/`2e35c082` 1.1–1.6 raw ms each, `4a0d597a` ×6) are full-screen
+  single-texture layers: stage 0 = `lerp(C0, C1, tex)`. Register inputs were "not normalized", so the stage
+  ran the exact integer combiner (ALU-bound at 307 MHz over 1408×792). Of the 12,015 fragment modules
+  in Eden's capture, 9,331 still had an exact stage, mostly clamped scale-1 (21,912 ops) and scale-2 (3,550).
+  - A clamping ADD/SUB stage is now fast for any inputs and scale: register inputs keep their 8-bit wrap
+    (it lands them in [0, 1]), then `clamp((d + bias +- mix(a, b, c)) * scale)` in floats.
+  - A non-clamping ADD with D = zero, no bias, scale 1 or ½ cannot leave [0, 1], so it counts as clamping
+    (fast, and its register stays normalized, which drops the next stage's wrap).
+  - Unchanged: comparison shaders and alpha under an alpha test stay exact.
+  - Seed rebuilt from an Eden cold boot (`runs/gpu14-cold`), packed then pruned to the stage keys that boot
+    looked up (fragment stage records no session used, and shaders nothing references): 9,788 -> 5,895
+    shaders, 39.5 -> 28.2 MB; fragment code mean 2,955 -> 1,730 bytes; Eden warm preload 46.6 -> 37.9 s with
+    nothing compiled (`runs/pic-gpu14s`; pictures match rr-gpu7 apart from animation timing).
+  - rr-gpu15: registers still holding their uniform value are read pre-wrapped. `shader_info.cpp` uploads
+    every loaded register a second time, 8-bit wrapped (`tevprev_w`, `tevreg{n}_w`, after the plain ones),
+    and A/B/C inputs reading an unwritten register use that copy: no per-pixel `tev_overflow` of uniforms
+    (the menu-layer shaders were still 1,536-1,792 bytes after gpu14, mostly those wraps). Seed rebuilt the
+    same way from `runs/gpu15-cold` (2,960 compiles; the uniform block changed the vertex GLSL too, so stale
+    vertex records are pruned as well): 5,895 shaders, 12,634 stage records (exactly the recipes' keys),
+    26.7 MB; fragment code mean 1,633 bytes. `builder/deko-seed-prune.py SEED_OUT seed local stages.bin`.
+    rr-gpu15s / base-gpu15s: Eden boots compile nothing (preload 38 s), pictures match rr-gpu14s apart from
+    animation timing (`runs/pic-gpu15s`, `runs/base-gpu15s-check`). Deployed 2026-12-09.
+- **Handheld GPU profile** (rr-gpu16, owner's choice 2026-12-09): `perf_switch.cpp` sets Nintendo's 460.8 MHz
+  handheld profile (apm `0x92220008`: CPU 1020 / GPU 460.8 / EMC 1331.2, a retail configuration) once, at the
+  first clock use. Skipped when the handheld profile is not the default `0x00020003` or the GPU already runs off
+  its stock rate (another tool set it); never re-applied, so sys-clk profiles override it; restored at exit;
+  docked untouched. `gpu_handheld_460 0` turns it off. The 1 Hz `clk MHz` report shows the result.
+- **Open: intermittent Eden device loss at vanilla's title → menu transition** (`runs/base-gpu11-check`,
+  second A press, 235 s; base-t9's exit at 242 s is likely the same).
+  - Not reproduced in four more runs: `runs/base-gpu11-c0/c1/c0b/c1b`, two each with
+    `texture_compact_intensity` 0 and 1.
+  - The compact upload path pads rows to 256 bytes, and `format_info` covers R8/RG8. The NEON index copy
+    does not alias.
+  - Suspect an Eden issue, possibly the unimplemented IMAD.HI shaders, but watch the first console boot of
+    gpu11 at the title → menu step.
 
 ## Shared setup for the translator items (1, 2, 5, 6)
 
