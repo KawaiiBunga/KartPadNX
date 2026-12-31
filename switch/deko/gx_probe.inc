@@ -77,8 +77,8 @@ void probe_draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first
   if (++draw > 3)
     return;
   const auto p = state.pipeline;
-  auto *target = find_view(state.target.Get());
-  auto *depth = find_view(state.depthTarget.Get());
+  auto *target = state.target;
+  auto *depth = state.depthTarget;
   if (!target || !target->tex->valid)
     return;
   const uint32_t width = std::max(1u, target->tex->width >> target->baseMip);
@@ -184,9 +184,9 @@ void probe_draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first
       dkCmdBufSetViewports(R.cmd, 0, &vp, 1);
       if (phase >= 2 && phase <= 4)
         dkCmdBufSetScissors(R.cmd, 0, &sc, 1);
-      bind_stage(p->vs, DkStage_Vertex);
-      if (phase >= 5)
-        bind_stage(p->fs, DkStage_Fragment);
+      state.bindings.invalidate();
+      state.dirtyGroups = (1u << kGroups) - 1;
+      bind_slots(*p->plan);
       if (indexed) {
         dkCmdBufBindIdxBuffer(R.cmd, state.indexFormat, state.index->mem.gpu + state.indexOffset);
         dkCmdBufDrawIndexed(R.cmd, p->topology, count, instances, first, base, firstInstance);
@@ -207,6 +207,9 @@ void probe_draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first
   dkCmdBufSetViewports(R.cmd, 0, &vp, 1);
   dkCmdBufSetScissors(R.cmd, 0, &sc, 1);
   state.boundPipeline = nullptr;
+  state.words = {};
+  state.plan = nullptr;
+  state.bindings.invalidate();
   image_free_later(mem);
   pendingProbe = {target, width, height, draw};
 }

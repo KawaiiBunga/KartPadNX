@@ -17,6 +17,8 @@ required={'dkDeviceCreate','dkQueueCreate','dkQueuePresentImage','dkQueueFlush',
           '__wrap_wgpuDeviceCreateShaderModule','__wrap_wgpuShaderModuleRelease',
           '__wrap_wgpuTextureCreateView','__wrap_wgpuTextureViewRelease'}
 forbidden=re.compile(r'^(vkCreateInstance|vkGetInstanceProcAddr|vkCreateDevice|nvk_\w+|nouveau_ws_\w+)$')
+# These handles are the native adapter's own structs (switch/deko/backend_internal.h): Dawn must never see one.
+own_handle=re.compile(r'^wgpu(CommandEncoder|CommandBuffer|RenderPassEncoder|RenderPipeline|BindGroup(?!Layout)|Texture|Sampler)\w+$')
 results=[]
 
 def romfs_file(nro, wanted):
@@ -59,6 +61,7 @@ for directory,name in [('switch-fullapp','kartpad.nro'),('switch-fullapp-rr','ka
     assert not (missing:=required-defined.keys()),f'{name}: missing native graphics symbols: {missing}'
     assert any(s.startswith('_Z20kartpad_deko_present') for s in defined),f'{name}: missing native presentation bridge'
     assert not (bad:=[s for s in defined if forbidden.match(s)]),f'{name}: linked legacy driver symbols: {bad[:10]}'
+    assert not (bad:=[s for s in defined if own_handle.match(s)]),f'{name}: calls that hand our objects to Dawn, unwrapped: {bad[:10]}'
     mapping=(folder/'kartpad_full.map').read_text(errors='replace')
     assert not re.search(r'LOAD .*?(?:libnvk\.a|libvulkan\.a|libEGL\.a|libglapi\.a)',mapping),f'{name}: legacy graphics library in link map'
     header=subprocess.check_output([str(bin_dir/'aarch64-none-elf-readelf'),'-h',str(elf)],text=True)
@@ -82,7 +85,7 @@ for directory,name in [('switch-fullapp','kartpad.nro'),('switch-fullapp-rr','ka
           'shader_training':b'shader training: session=' in data,
           'command_arena':any('CommandArena' in s for s in defined),
           'binding_cache':b'binding_cache.h' in elf.read_bytes(),
-          'translucent_state_reuse':b'splitAlphaDirty' in elf.read_bytes(),
+          'single_call_gx_draws':any('kartpad_deko_draw_gx' in s for s in defined),
           'batched_dvd_index':b'index timing: %s %.1f ms since scan start' in data,
           'image_heap_reclamation':b'trim_image_chunks' in elf.read_bytes(),
           'menu_model_return_boundary':b'[menu-model-abi] target=' in data,

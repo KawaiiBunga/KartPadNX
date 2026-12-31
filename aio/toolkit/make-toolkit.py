@@ -223,21 +223,30 @@ def sync_runtime_patches(old_dir, stg):
 TRANSLATOR_PATCHES = ('translator-upstream.patch', 'translator-kartpad.patch')
 
 
-def apply_translator_patch(stg):
-    """The translator patches of switch/patches on the staged translator, in order: the changes
-    ported from upstream Wiicompiled, then KartPad's own. Per file, the patches a staged tree
-    already has are left alone (the last one that undoes cleanly, and those before it) and the
-    rest applied; then Translator.Cli is rebuilt, which needs the .NET 8 SDK (KPNX_DOTNET_SDK =
-    its dotnet.exe, else dotnet on PATH)."""
+def translator_chains(patch_dir):
+    """{path: its diffs, in the order the translator patches apply}"""
     chains = {}
     for name in TRANSLATOR_PATCHES:
-        text = (REPO / 'switch/patches' / name).read_text(encoding='utf-8').replace('\r\n', '\n')
+        text = (patch_dir / name).read_text(encoding='utf-8').replace('\r\n', '\n')
         for part in re.split(r'^(?=diff --git )', text, flags=re.M):
             m = re.match(r'diff --git a/(\S+) b/', part)
             if m:
                 chains.setdefault(m.group(1), []).append(part)
+    return chains
+
+
+def apply_translator_patch(stg, old_dir=None):
+    """The translator patches of switch/patches on the staged translator, in order: the changes
+    ported from upstream Wiicompiled, then KartPad's own. Per file, the patches a staged tree
+    already has are left alone (the last one that undoes cleanly, and those before it) and the
+    rest applied; a file that has the patches of old_dir instead (the previous release's
+    switch/patches) gets those undone first. Then Translator.Cli is rebuilt, which needs the
+    .NET 8 SDK (KPNX_DOTNET_SDK = its dotnet.exe, else dotnet on PATH)."""
+    new = translator_chains(REPO / 'switch/patches')
+    old = translator_chains(old_dir) if old_dir else {}
     changed = False
-    for rel, chain in chains.items():
+    for rel in sorted(new.keys() | old.keys()):
+        chain = new.get(rel, [])
         f = stg / rel
         raw = f.read_bytes().decode('utf-8') if f.is_file() else ''
         crlf = '\r\n' in raw
@@ -252,20 +261,29 @@ def apply_translator_patch(stg):
                 break
             except SystemExit:
                 pass
-        if applied == len(chain):
+        if chain and applied == len(chain):
             continue
+        if old.get(rel, chain) != chain:
+            for part in reversed(old[rel]):
+                lines = apply_section(lines, rel, part, reverse=True)
+            applied = 0
         for part in chain[applied:]:
             lines = apply_section(lines, rel, part)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        out = '\n'.join(lines) + '\n'
-        f.write_bytes((out.replace('\n', '\r\n') if crlf else out).encode('utf-8'))
+        if lines:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            out = '\n'.join(lines) + '\n'
+            f.write_bytes((out.replace('\n', '\r\n') if crlf else out).encode('utf-8'))
+        else:
+            f.unlink(missing_ok=True)
         print(f'translator patch applied: {rel}')
         changed = True
     if not changed:
         return
     cli = stg / 'translator/src/Translator.Cli'
     dotnet = os.environ.get('KPNX_DOTNET_SDK') or shutil.which('dotnet') or 'dotnet'
-    if subprocess.run([dotnet, 'build', str(cli / 'Translator.Cli.csproj'), '-c', 'Release', '-nologo', '-v', 'q']).returncode:
+    # A new advisory for a NuGet package is a warning, not a reason to stop building.
+    if subprocess.run([dotnet, 'build', str(cli / 'Translator.Cli.csproj'), '-c', 'Release', '-nologo', '-v', 'q',
+                       '-p:WarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904']).returncode:
         sys.exit('rebuilding the patched translator failed: install the .NET 8 SDK or set KPNX_DOTNET_SDK')
     for obj in (stg / 'translator/src').glob('*/obj'):
         shutil.rmtree(obj)
@@ -360,7 +378,7 @@ def main():
     tk.copy_tree(stg, 'build/wiicompiled-fpscr', skip=SKIP_DIRS | {'obj'}, skip_top={'generated', 'test_output'},
                  exclude=('*.pdb',))
     sync_runtime_patches(BLD / 'switch/patches/runtime', out / 'build/wiicompiled-fpscr')
-    apply_translator_patch(out / 'build/wiicompiled-fpscr')
+    apply_translator_patch(out / 'build/wiicompiled-fpscr', BLD / 'switch/patches')
     dll =out / 'build/wiicompiled-fpscr/translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll'
     if not dll.is_file():
         sys.exit(f'translator not built: {dll} (dotnet build it first)')

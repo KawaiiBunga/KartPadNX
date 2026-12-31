@@ -2,7 +2,7 @@
 # pthread/exit wraps, the deko3d wrap list, and the Dawn/Aurora/libnx link group.
 include_guard(GLOBAL)
 set(KARTPAD_GUEST_WRAP_SYMBOLS
-    func_801B3BAC func_80199D64 func_80199E30 func_8019A91C func_8019A970
+    func_801B3BAC func_80199D64 func_80199E30 func_8019A91C
     func_80062C50 func_80064FD0
     func_80035340 func_800353B0 func_800365D0 func_80041D10
     func_807BE030 func_80199D30 func_8006E6F0 func_80052FD0 func_8006D6E0
@@ -35,7 +35,8 @@ function(kartpad_link_switch_graphics target)
   # pthread_join frees the 8 MiB stack __wrap_pthread_create allocated, after
   # libnx's join has unmapped the stack mirror (clang_tls_switch.c).
   target_link_options(${target} PRIVATE
-    "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join" "LINKER:--wrap=exit"
+    "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join" "LINKER:--wrap=exit" "LINKER:--wrap=abort"
+    "LINKER:--wrap=_Unwind_Find_FDE"
     "LINKER:--wrap=nvGpuChannelAppendEntry" "LINKER:--wrap=nvGpuChannelKickoff"
     "LINKER:--allow-multiple-definition"
     "LINKER:-Map,${CMAKE_CURRENT_BINARY_DIR}/${target}.map")

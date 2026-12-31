@@ -8,7 +8,6 @@
 
 namespace kd {
 std::unordered_map<std::string, Stage> stageCache;
-std::unordered_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
 std::unordered_map<WGPUShaderModule, std::pair<std::string, int>> modules;
 uint64_t micros_since(std::chrono::steady_clock::time_point start) {
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -225,7 +224,7 @@ WGPURenderPipeline __wrap_wgpuDeviceCreateRenderPipeline(WGPUDevice d,
                                                          const WGPURenderPipelineDescriptor *desc) {
   // Build privately. A partially translated pipeline is never published, and
   // the render worker can upload, submit and present while this call compiles.
-  auto p = std::make_shared<kd::Pipeline>();
+  auto p = std::make_unique<kd::Pipeline>();
   p->label = kd::str(desc->label);
   const auto stagesStart = std::chrono::steady_clock::now();
   p->vs = kd::compile(desc->vertex.module, desc->vertex.entryPoint, swdk::ShaderStage::Vertex);
@@ -321,33 +320,11 @@ WGPURenderPipeline __wrap_wgpuDeviceCreateRenderPipeline(WGPUDevice d,
       }
     }
   }
-  // The handle is the native pipeline itself (no Dawn pipeline: its modules are not Dawn objects).
-  // Its address cannot be reused while a recorded SetPipeline still holds the shared_ptr.
-  auto h = reinterpret_cast<WGPURenderPipeline>(p.get());
   kd::count_pipeline_build(stagesUs, kd::micros_since(stateStart));
-  kd::Lock l(kd::mutex);
-  kd::pipelines[h] = p;
-  return h;
+  return reinterpret_cast<WGPURenderPipeline>(p.release());
 }
 void __wrap_wgpuRenderPipelineAddRef(WGPURenderPipeline h) {
-  {
-    kd::Lock l(kd::mutex);
-    if (auto it = kd::pipelines.find(h); it != kd::pipelines.end()) {
-      ++it->second->refs;
-      return;
-    }
-  }
-  __real_wgpuRenderPipelineAddRef(h);
+  kd::pipeline(h)->refs.fetch_add(1, std::memory_order_relaxed);
 }
-void __wrap_wgpuRenderPipelineRelease(WGPURenderPipeline h) {
-  {
-    kd::Lock l(kd::mutex);
-    if (auto it = kd::pipelines.find(h); it != kd::pipelines.end()) {
-      if (!--it->second->refs)
-        kd::pipelines.erase(it);
-      return;
-    }
-  }
-  __real_wgpuRenderPipelineRelease(h);
-}
+void __wrap_wgpuRenderPipelineRelease(WGPURenderPipeline h) { kd::drop(kd::pipeline(h)); }
 }

@@ -217,7 +217,8 @@ stage_translate() {
 
   # 2c. build the translator
   local dll="$stg/translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll"
-  dotnet build "$stg/translator/src/Translator.Cli/Translator.Cli.csproj" -c Release
+  dotnet build "$stg/translator/src/Translator.Cli/Translator.Cli.csproj" -c Release \
+    -p:WarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904
 
   # 2d. manifest with workspace_root pointing at the repo root
   mkdir -p "$repo/build"

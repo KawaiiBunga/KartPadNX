@@ -24,7 +24,7 @@ def hook_addresses(overlay):
         a = overlay.index(site)
         end = overlay.find('[[maybe_unused]] loc_', a)
         block = overlay[a:end if end >= 0 else len(overlay)]
-        m = re.search(r'InvokeDirectCpu<0x(818[0-9A-F]{5})u>|goto loc_(818[0-9A-F]{5});', block)
+        m = re.search(r'(?:InvokeDirectCpu<|MKW_STATIC_TRANSLATED_CALL\()0x(818[0-9A-F]{5})u|goto loc_(818[0-9A-F]{5});', block)
         assert m, site
         found.append(m[1] or m[2])
     return found
@@ -107,7 +107,7 @@ def transform(s, sources):
     body = body[:at]+''.join('    ctx->gpr['+str(i)+'] = r'+str(i)+';\n' for i in [5,11,12])+ '    ctx->ctr = ctr;\n'+body[at:]
     assert body.count('r1 = (r1 + 32);') == 1
     for name in NAMES[1:3]:
-        assert 'InvokeDirectCpu<0x' + name[len('rr_kamek_'):] + 'u>' not in body
+        assert '0x' + name[len('rr_kamek_'):] + 'u' not in body
     assert 'switch (ctx->lr)' not in body
     assert body.count('loc_80831038:') == 1
     result = s[:a]+body+s[e:]

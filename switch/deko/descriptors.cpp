@@ -104,12 +104,16 @@ void image_slot_free(uint32_t slot) {
     g_stats.imagesUsed--;
 }
 
-uint32_t sampler_slot(const DkSampler& sampler, uint64_t key) {
+uint32_t sampler_slot(const DkSampler& sampler, uint64_t key, uint32_t& last) {
     const uint64_t frame = R.frame + 1;
+    if (last != 0 && g_samplers[last].key == key) {
+        g_samplers[last].lastFrame = frame;
+        return last;
+    }
     auto it = g_samplerByKey.find(key);
     if (it != g_samplerByKey.end()) {
         g_samplers[it->second].lastFrame = frame;
-        return it->second;
+        return last = it->second;
     }
     uint32_t slot = 0;
     if (g_nextSampler < kSamplerDescriptors) {
@@ -141,7 +145,7 @@ uint32_t sampler_slot(const DkSampler& sampler, uint64_t key) {
     dkCmdBufPushData(R.cmd, sampler_descriptors() + slot * sizeof(DkSamplerDescriptor), &d, sizeof d);
     push_descriptor_barrier();
     g_stats.samplerWrites++;
-    return slot;
+    return last = slot;
 }
 
 DescriptorStats descriptor_stats() { return g_stats; }

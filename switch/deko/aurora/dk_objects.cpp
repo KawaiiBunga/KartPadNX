@@ -1,45 +1,12 @@
-// The shadows of Aurora's WebGPU textures, views, samplers and bind groups (dk_objects.hpp).
-// The __wrap_ functions below take the place of Dawn's for every caller in the NRO
-// (switch/deko/wrap-symbols.txt, linked by switch/cmake/GraphicsLink.cmake):
-// each calls Dawn's (__real_) and keeps the shadow in step.
+// Aurora's WebGPU textures, views and samplers (dk_objects.hpp). The __wrap_ functions below take the place
+// of Dawn's for every caller in the NRO (switch/deko/wrap-symbols.txt, linked by switch/cmake/GraphicsLink.cmake).
 #include "dk_objects.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <mutex>
-#include <unordered_map>
 
-std::recursive_mutex &kartpad_deko_object_mutex();
 extern "C" int kartpad_opt(const char *key, int fallback) __attribute__((weak));
-
-namespace {
-// perf.cfg gpu_addref_nolock (default 1): texture, view and sampler AddRef skip the object mutex. The caller
-// owns a reference, so nothing can destroy the object meanwhile, and Dawn's count and the shadow's are both
-// atomic. The render worker holds that mutex while frame_begin waits for the GPU, and the GX worker's AddRefs
-// (GXCopyTex) waited behind it: 37% of the GX worker's race samples (Eden profile, base-g3).
-std::unique_lock<std::recursive_mutex> addref_lock() {
-    static const bool locked = kartpad_opt && kartpad_opt("gpu_addref_nolock", 1) == 0;
-    return locked ? std::unique_lock<std::recursive_mutex>(kartpad_deko_object_mutex())
-                  : std::unique_lock<std::recursive_mutex>();
-}
-}  // namespace
-
-extern "C" {
-void kartpad_deko_group_create(WGPUBindGroup, const WGPUBindGroupDescriptor*);
-void kartpad_deko_group_ref(WGPUBindGroup, int);
-WGPUTexture __real_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescriptor const* descriptor);
-void __real_wgpuTextureAddRef(WGPUTexture texture);
-void __real_wgpuTextureRelease(WGPUTexture texture);
-WGPUTextureView __real_wgpuTextureCreateView(WGPUTexture texture, WGPUTextureViewDescriptor const* descriptor);
-void __real_wgpuTextureViewAddRef(WGPUTextureView view);
-void __real_wgpuTextureViewRelease(WGPUTextureView view);
-WGPUSampler __real_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescriptor const* descriptor);
-void __real_wgpuSamplerAddRef(WGPUSampler sampler);
-void __real_wgpuSamplerRelease(WGPUSampler sampler);
-WGPUBindGroup __real_wgpuDeviceCreateBindGroup(WGPUDevice device, WGPUBindGroupDescriptor const* descriptor);
-void __real_wgpuBindGroupAddRef(WGPUBindGroup group);
-void __real_wgpuBindGroupRelease(WGPUBindGroup group);
-}
 
 namespace aurora::gfx::dk {
 using swdk::R;
@@ -47,15 +14,7 @@ using swdk::dklog;
 
 namespace {
 
-// Every lookup and update is a short map operation, so a plain mutex: on devkitPro newlib a
-// shared_mutex is a pthread rwlock whose every unlock broadcasts a condition variable (a kernel
-// call), and draws looked objects up several times each.
-std::mutex g_mutex;
-std::unordered_map<const void*, Tex*> g_textures;
-std::unordered_map<const void*, View*> g_views;
-std::unordered_map<const void*, Samp*> g_samplers;
-std::unordered_map<const void*, BindGroup*> g_bindGroups;
-ObjectStats g_stats;  // under g_mutex
+std::mutex g_viewMutex;  // every Tex::views
 
 // descriptor slots of released views, retired by the render worker
 std::mutex g_slotMutex;
@@ -65,13 +24,6 @@ std::vector<uint32_t> g_freedSlots;
 // colour / depth targets (make_texture). Read at the first texture.
 bool g_compression = false;
 bool g_depthCompression = false;
-
-template <class T> T* find(std::unordered_map<const void*, T*>& map, const void* h) {
-    if (!h) return nullptr;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = map.find(h);
-    return it == map.end() ? nullptr : it->second;
-}
 
 const char* label_of(WGPUStringView s) {
     return s.data ? s.data : "";
@@ -103,64 +55,32 @@ uint64_t fnv_bytes(const void* p, size_t n, uint64_t h = 0xCBF29CE484222325ull) 
     return h;
 }
 
-// ---- destruction (the last reference): under no lock; the maps were updated by the caller
-void destroy(Tex* t) {
+// ---- the last reference
+template <class T> bool last_ref(T* o) { return o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1; }
+void release_tex(Tex* t) {
+    if (!last_ref(t)) return;
     if (t->valid) swdk::image_free_deferred(t->mem);
     delete t;
 }
-void release_tex(Tex* t);
-void destroy(View* v) {
+void release_view(View* v) {
+    if (!last_ref(v)) return;
+    Tex* t = v->tex;
+    {
+        std::lock_guard<std::mutex> lock(g_viewMutex);
+        auto it = std::find(t->views.begin(), t->views.end(), v);
+        *it = t->views.back();
+        t->views.pop_back();
+    }
     if (v->slot) {
         std::lock_guard<std::mutex> lock(g_slotMutex);
         g_freedSlots.push_back(v->slot);
     }
-    Tex* t = v->tex;
     delete v;
-    if (t) release_tex(t);
-}
-void release_view(View* v);
-void release_sampler(Samp* s);
-void destroy(Samp* s) { delete s; }
-void destroy(BindGroup* g) {
-    for (auto& e : g->entries) {
-        if (e.view) release_view(e.view);
-        if (e.sampler) release_sampler(e.sampler);
-    }
-    delete g;
-}
-
-template <class T> bool drop(std::unordered_map<const void*, T*>& map, T* obj, uint64_t ObjectStats::*alive) {
-    if (obj->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return false;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = map.find(obj->handle);
-        if (it != map.end() && it->second == obj) map.erase(it);
-        g_stats.*alive -= 1;
-    }
-    return true;
-}
-
-void release_tex(Tex* t) {
-    if (drop(g_textures, t, &ObjectStats::textures)) {
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            if (t->valid) g_stats.imageBytes -= t->mem.size;
-        }
-        destroy(t);
-    }
-}
-void release_view(View* v) {
-    if (drop(g_views, v, &ObjectStats::views)) destroy(v);
-}
-void release_sampler(Samp* s) {
-    if (drop(g_samplers, s, &ObjectStats::samplers)) destroy(s);
-}
-void release_bind_group(BindGroup* g) {
-    if (drop(g_bindGroups, g, &ObjectStats::bindGroups)) destroy(g);
+    release_tex(t);
 }
 
 // ---- creation
-Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
+Tex* make_texture(const WGPUTextureDescriptor& d) {
     static bool once = [] {
         g_compression = !kartpad_opt || kartpad_opt("gpu_compression", 1) != 0;
         g_depthCompression = !kartpad_opt || kartpad_opt("gpu_depth_compression", 1) != 0;
@@ -171,7 +91,6 @@ Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     }();
     (void)once;
     auto* t = new Tex;
-    t->handle = handle;
     t->wformat = d.format;
     t->width = std::max<uint32_t>(d.size.width, 1);
     t->height = std::max<uint32_t>(d.size.height, 1);
@@ -187,16 +106,17 @@ Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     t->blockW = f.blockW;
     t->blockH = f.blockH;
     t->blockBytes = f.blockBytes;
+    if (!R.device) return t;
     if (f.format == DkImageFormat_None) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_stats.unknownFormats++ < 16)
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
             dklog("textures: WebGPU format 0x%X (%s, %ux%u) has no deko3d format: not drawn", unsigned(d.format),
                   t->label.c_str(), t->width, t->height);
         return t;
     }
     if (t->samples > 1) {
-        static int logged = 0;
-        if (logged++ < 4)
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
             dklog("textures: %s asks for %u samples; drawn single-sampled (multisampling is not supported here)",
                   t->label.c_str(), t->samples);
     }
@@ -232,6 +152,12 @@ Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     dkImageInitialize(&t->image, &layout, t->mem.block, t->mem.offset);
     t->valid = true;
     return t;
+}
+
+bool same_view(const DkImageView& a, const DkImageView& b) {
+    return a.type == b.type && a.format == b.format && a.dsSource == b.dsSource && a.layerOffset == b.layerOffset &&
+           a.layerCount == b.layerCount && a.mipLevelOffset == b.mipLevelOffset && a.mipLevelCount == b.mipLevelCount &&
+           std::equal(a.swizzle, a.swizzle + 4, b.swizzle);
 }
 
 }  // namespace
@@ -352,10 +278,6 @@ FormatInfo format_info(WGPUTextureFormat f) {
     return i;
 }
 
-Tex* find_texture(WGPUTexture t) { return find(g_textures, t); }
-View* find_view(WGPUTextureView v) { return find(g_views, v); }
-Samp* find_sampler(WGPUSampler s) { return find(g_samplers, s); }
-
 uint32_t view_slot(View* v) {
     if (!v || !v->tex || !v->tex->valid) return swdk::kEmptyImage;
     if (v->slot == 0) {
@@ -370,7 +292,7 @@ uint32_t view_slot(View* v) {
 
 DkResHandle texture_handle(View* v, Samp* s) {
     const uint32_t image = view_slot(v);
-    const uint32_t sampler = s ? swdk::sampler_slot(s->sampler, s->key) : uint32_t(swdk::kSamplerNearestClamp);
+    const uint32_t sampler = s ? swdk::sampler_slot(s->sampler, s->key, s->slot) : uint32_t(swdk::kSamplerNearestClamp);
     return dkMakeTextureHandle(image, sampler);
 }
 
@@ -390,117 +312,75 @@ DkImageView level_view(Tex* t, uint32_t level) {
     return v;
 }
 
-ObjectStats object_stats() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_stats;
-}
-
 }  // namespace aurora::gfx::dk
 
 using namespace aurora::gfx::dk;
 
 extern "C" {
 
-WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescriptor const* descriptor) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    WGPUTexture t = __real_wgpuDeviceCreateTexture(device, descriptor);
-    if (t && descriptor && R.device) {
-        Tex* shadow = make_texture(t, *descriptor);
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto [it, inserted] = g_textures.emplace(t, shadow);
-        if (!inserted) it->second = shadow;  // (a stale entry: Dawn reused the address)
-        g_stats.textures++;
-        g_stats.texturesCreated++;
-        if (shadow->valid) g_stats.imageBytes += shadow->mem.size;
-    }
-    return t;
+WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice, WGPUTextureDescriptor const* d) {
+    return reinterpret_cast<WGPUTexture>(make_texture(*d));
 }
 
 void __wrap_wgpuTextureAddRef(WGPUTexture texture) {
-    auto apiLock = addref_lock();
-    if (Tex* t = find(g_textures, texture)) t->refs.fetch_add(1, std::memory_order_relaxed);
-    __real_wgpuTextureAddRef(texture);
+    find_texture(texture)->refs.fetch_add(1, std::memory_order_relaxed);
 }
 
-void __wrap_wgpuTextureRelease(WGPUTexture texture) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    if (Tex* t = find(g_textures, texture)) release_tex(t);
-    __real_wgpuTextureRelease(texture);
-}
+void __wrap_wgpuTextureRelease(WGPUTexture texture) { release_tex(find_texture(texture)); }
 
 WGPUTextureView __wrap_wgpuTextureCreateView(WGPUTexture texture, WGPUTextureViewDescriptor const* d) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    WGPUTextureView v = __real_wgpuTextureCreateView(texture, d);
-    Tex* t = find(g_textures, texture);
-    if (!v || !t) return v;
-    // Dawn caches both default and descriptor-equivalent texture views. Each
-    // CreateView result owns a reference to the same native view, including its
-    // descriptor slot and the single reference it holds on its parent texture.
-    if (View* existing = find(g_views, v)) {
-        existing->refs.fetch_add(1, std::memory_order_relaxed);
-        return v;
-    }
-    auto* view = new View;
-    view->handle = v;
-    view->tex = t;
-    t->refs.fetch_add(1, std::memory_order_relaxed);
-    dkImageViewDefaults(&view->view, &t->image);
+    Tex* t = find_texture(texture);
+    DkImageView view{};
+    dkImageViewDefaults(&view, &t->image);
     const uint32_t base = d ? d->baseMipLevel : 0;
     uint32_t count = d && d->mipLevelCount != WGPU_MIP_LEVEL_COUNT_UNDEFINED ? d->mipLevelCount : t->mips - base;
     count = std::min(count, t->mips > base ? t->mips - base : 1u);
-    view->baseMip = base;
-    view->mipCount = count;
-    view->view.mipLevelOffset = uint8_t(base);
-    view->view.mipLevelCount = uint8_t(count);
+    view.mipLevelOffset = uint8_t(base);
+    view.mipLevelCount = uint8_t(count);
     if (d && d->format != WGPUTextureFormat_Undefined && d->format != t->wformat) {
         const FormatInfo f = format_info(d->format);
-        if (f.format != DkImageFormat_None) view->view.format = f.format;
+        if (f.format != DkImageFormat_None) view.format = f.format;
     }
     if (d && d->arrayLayerCount != WGPU_ARRAY_LAYER_COUNT_UNDEFINED && t->layers > 1) {
-        view->view.layerOffset = uint16_t(d->baseArrayLayer);
-        view->view.layerCount = uint16_t(d->arrayLayerCount);
-        if (d->dimension == WGPUTextureViewDimension_2D) view->view.type = DkImageType_2D;
+        view.layerOffset = uint16_t(d->baseArrayLayer);
+        view.layerCount = uint16_t(d->arrayLayerCount);
+        if (d->dimension == WGPUTextureViewDimension_2D) view.type = DkImageType_2D;
     }
-    if (d && d->aspect == WGPUTextureAspect_StencilOnly) view->view.dsSource = DkDsSource_Stencil;
+    if (d && d->aspect == WGPUTextureAspect_StencilOnly) view.dsSource = DkDsSource_Stencil;
     for (const WGPUChainedStruct* c = d ? d->nextInChain : nullptr; c; c = c->next) {
         if (c->sType == WGPUSType_TextureComponentSwizzleDescriptor) {
             const auto* s = reinterpret_cast<const WGPUTextureComponentSwizzleDescriptor*>(c);
-            view->view.swizzle[0] = swizzle_of(s->swizzle.r, DkImageSwizzle_Red);
-            view->view.swizzle[1] = swizzle_of(s->swizzle.g, DkImageSwizzle_Green);
-            view->view.swizzle[2] = swizzle_of(s->swizzle.b, DkImageSwizzle_Blue);
-            view->view.swizzle[3] = swizzle_of(s->swizzle.a, DkImageSwizzle_Alpha);
+            view.swizzle[0] = swizzle_of(s->swizzle.r, DkImageSwizzle_Red);
+            view.swizzle[1] = swizzle_of(s->swizzle.g, DkImageSwizzle_Green);
+            view.swizzle[2] = swizzle_of(s->swizzle.b, DkImageSwizzle_Blue);
+            view.swizzle[3] = swizzle_of(s->swizzle.a, DkImageSwizzle_Alpha);
         }
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_views[v] = view;
-    g_stats.views++;
-    return v;
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    for (View* v : t->views) {
+        if (!same_view(v->view, view)) continue;
+        // One whose last reference just went is waiting for this mutex to unlink itself: leave it alone.
+        for (int32_t n = v->refs.load(std::memory_order_relaxed); n > 0;)
+            if (v->refs.compare_exchange_weak(n, n + 1, std::memory_order_relaxed)) return reinterpret_cast<WGPUTextureView>(v);
+    }
+    auto* v = new View;
+    v->tex = t;
+    t->refs.fetch_add(1, std::memory_order_relaxed);
+    v->baseMip = base;
+    v->mipCount = count;
+    v->view = view;
+    t->views.push_back(v);
+    return reinterpret_cast<WGPUTextureView>(v);
 }
 
 void __wrap_wgpuTextureViewAddRef(WGPUTextureView view) {
-    auto apiLock = addref_lock();
-    if (View* v = find(g_views, view)) v->refs.fetch_add(1, std::memory_order_relaxed);
-    __real_wgpuTextureViewAddRef(view);
+    find_view(view)->refs.fetch_add(1, std::memory_order_relaxed);
 }
 
-void __wrap_wgpuTextureViewRelease(WGPUTextureView view) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    if (View* v = find(g_views, view)) release_view(v);
-    __real_wgpuTextureViewRelease(view);
-}
+void __wrap_wgpuTextureViewRelease(WGPUTextureView view) { release_view(find_view(view)); }
 
-WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescriptor const* d) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    WGPUSampler s = __real_wgpuDeviceCreateSampler(device, d);
-    if (!s || !R.device) return s;
-    // Dawn interns sampler descriptors. A cache hit is another owned reference,
-    // not a new shadow replacing the object still held by earlier callers.
-    if (Samp* existing = find(g_samplers, s)) {
-        existing->refs.fetch_add(1, std::memory_order_relaxed);
-        return s;
-    }
+WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice, WGPUSamplerDescriptor const* d) {
     auto* samp = new Samp;
-    samp->handle = s;
     DkSampler& k = samp->sampler;
     memset(&k, 0, sizeof k);  // (the key hashes its bytes, padding included)
     dkSamplerDefaults(&k);
@@ -518,10 +398,9 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
     k.lodClampMax = std::max(sd.lodMinClamp, sd.lodMaxClamp);
     k.maxAnisotropy = float(std::max<uint16_t>(sd.maxAnisotropy, 1));
     {
-        static uint32_t seenAniso = 0;  // bit n: a sampler with anisotropy n has been logged
+        static std::atomic<uint32_t> seenAniso{0};  // bit n: a sampler with anisotropy n has been logged
         const uint32_t a = std::min<uint32_t>(sd.maxAnisotropy, 31);
-        if (a > 1 && !(seenAniso & (1u << a))) {
-            seenAniso |= 1u << a;
+        if (a > 1 && !(seenAniso.fetch_or(1u << a, std::memory_order_relaxed) & (1u << a))) {
             dklog("samplers: first with anisotropy %u (%s)", a, label_of(sd.label));
         }
     }
@@ -530,66 +409,16 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
         k.compareOp = DkCompareOp(DkCompareOp_Never + (int(sd.compare) - int(WGPUCompareFunction_Never)));
     }
     samp->key = fnv_bytes(&k, sizeof k);
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_samplers[s] = samp;
-    g_stats.samplers++;
-    return s;
+    return reinterpret_cast<WGPUSampler>(samp);
 }
 
 void __wrap_wgpuSamplerAddRef(WGPUSampler sampler) {
-    auto apiLock = addref_lock();
-    if (Samp* s = find(g_samplers, sampler)) s->refs.fetch_add(1, std::memory_order_relaxed);
-    __real_wgpuSamplerAddRef(sampler);
+    find_sampler(sampler)->refs.fetch_add(1, std::memory_order_relaxed);
 }
 
 void __wrap_wgpuSamplerRelease(WGPUSampler sampler) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    if (Samp* s = find(g_samplers, sampler)) release_sampler(s);
-    __real_wgpuSamplerRelease(sampler);
-}
-
-// Bind groups created since boot, every source (perf_diag gxu bgall=).
-static std::atomic<uint64_t> g_bindGroupCreates{0};
-uint64_t kartpad_deko_bind_group_creates() { return g_bindGroupCreates.load(std::memory_order_relaxed); }
-
-WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, WGPUBindGroupDescriptor const* d) {
-    g_bindGroupCreates.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    WGPUBindGroup g = __real_wgpuDeviceCreateBindGroup(device, d);
-    if (!g || !d || !R.device) return g;
-    kartpad_deko_group_create(g, d);
-    auto* group = new BindGroup;
-    group->handle = g;
-    for (size_t i = 0; i < d->entryCount; i++) {
-        const WGPUBindGroupEntry& e = d->entries[i];
-        if (!e.textureView && !e.sampler) continue;
-        BindGroup::Entry entry;
-        entry.binding = e.binding;
-        entry.view = find(g_views, e.textureView);
-        entry.sampler = find(g_samplers, e.sampler);
-        // the bind group holds its views and samplers as Dawn's does
-        if (entry.view) entry.view->refs.fetch_add(1, std::memory_order_relaxed);
-        if (entry.sampler) entry.sampler->refs.fetch_add(1, std::memory_order_relaxed);
-        group->entries.push_back(entry);
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_bindGroups[g] = group;
-    g_stats.bindGroups++;
-    return g;
-}
-
-void __wrap_wgpuBindGroupAddRef(WGPUBindGroup group) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    kartpad_deko_group_ref(group, 1);
-    if (BindGroup* g = find(g_bindGroups, group)) g->refs.fetch_add(1, std::memory_order_relaxed);
-    __real_wgpuBindGroupAddRef(group);
-}
-
-void __wrap_wgpuBindGroupRelease(WGPUBindGroup group) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    kartpad_deko_group_ref(group, -1);
-    if (BindGroup* g = find(g_bindGroups, group)) release_bind_group(g);
-    __real_wgpuBindGroupRelease(group);
+    Samp* s = find_sampler(sampler);
+    if (last_ref(s)) delete s;
 }
 
 }  // extern "C"

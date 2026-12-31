@@ -38,6 +38,12 @@ bool KartPadMobileIsMotionRemote(unsigned int player);
 bool KartPadMobileReadClassicInputForPlayer(
     unsigned int player, KartPadMobileClassicInputSnapshot *snapshot);
 
+// Switch: the game switches the motor of player N's Wii Remote on or off, at most once per frame.
+void KartPadSetMotor(unsigned int player, bool on);
+
+// Switch, at exit with the other threads paused: no controller keeps vibrating.
+void KartPadStopMotors(void);
+
 // Switch: the system controller applet for players 1-4 (pairs, sideways Joy-Cons, Pro
 // Controllers); blocks until it closes. The port menu opens it.
 bool KartPadShowControllerApplet(void);
@@ -73,6 +79,10 @@ void KartPadInputSetSteeringStick(unsigned int player, int style, int stick);
 // does tricks and wheelies.
 int KartPadInputGetMotion(unsigned int player);
 void KartPadInputSetMotion(unsigned int player, int on);
+// Vibration strength for player N: 0 off, 1 weak, 2 normal (the default), 3 strong. Setting it
+// lets their controller vibrate for a moment.
+int KartPadInputGetVibration(unsigned int player);
+void KartPadInputSetVibration(unsigned int player, int strength);
 void KartPadInputResetMapping(unsigned int player, int style);
 void KartPadInputCopyMappingToAllPlayers(unsigned int player, int style);
 // The controller player N holds now: its style (-1 when none) and a name ("left Joy-Con, sideways";

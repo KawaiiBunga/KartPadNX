@@ -148,7 +148,8 @@ target_compile_options(mkw_cryptopp PRIVATE -w)
 add_library(mkw_base_shared STATIC ${MKW_BASE_COMMON_SHARDS})
 target_include_directories(mkw_base_shared PRIVATE ${_RT_INCLUDES})
 target_include_directories(mkw_base_shared SYSTEM PRIVATE "${KARTPAD_RUNTIME_INCLUDE}")
-target_compile_definitions(mkw_base_shared PRIVATE TARGET_PC __SWITCH__=1 NOMINMAX ${_PROFILE_DEFS})
+# MKW_TRANSLATED_CODE: calls through pointers use the short lookup of abi_bridge.h.
+target_compile_definitions(mkw_base_shared PRIVATE TARGET_PC __SWITCH__=1 NOMINMAX MKW_TRANSLATED_CODE=1 ${_PROFILE_DEFS})
 # -O3 over -O2: on-hardware data showed the hot path is bound by executed
 # instruction/call count, not raw code size (the -moutline size-shrink REGRESSED
 # it +29% median). Each shard bundles ~400 guest functions, so -O3's higher
@@ -163,7 +164,7 @@ target_compile_options(mkw_base_shared PRIVATE -O3 -fno-strict-aliasing ${_FP_OP
 # builder/pgo-gen.py from on-hardware samples. Build-level, so it ships as a separate NRO; the
 # [build] log line carries KARTPAD_PGO_TAG so a log always says which variant ran.
 set(KARTPAD_PGO_PROFILE "" CACHE FILEPATH "LLVM sample profile for the translated shards (empty = off)")
-option(KARTPAD_SPLIT_FUNCTIONS "Split never-sampled blocks out of every target the profile optimizes (needs KARTPAD_PGO_PROFILE)" OFF)
+option(KARTPAD_SPLIT_FUNCTIONS "Move blocks the profile never saw out of the translated functions (needs a PGO profile)" OFF)
 # Instrumented PGO training build: the targets sample PGO covers count every block instead
 # (src/pgo_instr_switch.c writes the counts to the SD). Replaces KARTPAD_PGO_PROFILE.
 option(KARTPAD_PGO_INSTRUMENT "Instrumented PGO training build (counts to sdmc:/switch/kartpad/pgo)" OFF)
@@ -188,6 +189,11 @@ elseif(KARTPAD_PGO_INSTR_PROFILE)
                  -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
   target_compile_options(mkw_base_shared PRIVATE ${_PGO_FLAGS})
   get_filename_component(_PGO_NAME "${KARTPAD_PGO_INSTR_PROFILE}" NAME)
+  # As for the sample profile below. Two thirds of the bytes of the functions a race runs are never executed.
+  if(KARTPAD_SPLIT_FUNCTIONS)
+    target_compile_options(mkw_base_shared PRIVATE -fsplit-machine-functions)
+    string(APPEND _PGO_NAME "+split")
+  endif()
   target_compile_definitions(kartpad_switch_shim PRIVATE "KARTPAD_PGO_TAG=\"${_PGO_NAME}\"")
 elseif(KARTPAD_PGO_PROFILE)
   if(NOT EXISTS "${KARTPAD_PGO_PROFILE}")
@@ -200,8 +206,7 @@ elseif(KARTPAD_PGO_PROFILE)
   # Machine function splitting (docs/RR-PERFORMANCE-2026-10.md): blocks the profile never saw
   # move to .text.split.<fn>, which the link order leaves behind the hot functions. Layout only:
   # the shards' instructions are unchanged apart from the branches between the two parts. The
-  # Retro Rewind shards (RetroRewind.cmake), KARTPAD_PGO_ALL's targets and ThinLTO's backends
-  # split the same way.
+  # Retro Rewind shards (RetroRewind.cmake) and ThinLTO's backends split the same way.
   if(KARTPAD_SPLIT_FUNCTIONS)
     target_compile_options(mkw_base_shared PRIVATE -fsplit-machine-functions)
     string(APPEND _PGO_NAME "+split")
@@ -289,6 +294,7 @@ set_source_files_properties(
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 set_source_files_properties(
     "${RT}/src/ppc_helpers.cpp" "${RT}/src/fpu_helpers.cpp"
+    "${RT}/src/hle/gx/gx_vertex.cpp"  # the viewport
     TARGET_DIRECTORY mkw_runtime_common
     PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 
@@ -397,7 +403,6 @@ target_sources(kartpad_full PRIVATE
     "${CMAKE_SOURCE_DIR}/src/thp_video_decoder.cpp"
     "${CMAKE_SOURCE_DIR}/src/thp_video_hle.cpp"
     "${CMAKE_SOURCE_DIR}/src/native_matrix.cpp"
-    "${CMAKE_SOURCE_DIR}/src/native_vector.cpp"
     "${CMAKE_SOURCE_DIR}/src/scalar_fp_cold.cpp"
     "${CMAKE_SOURCE_DIR}/src/native_scene.cpp"
     "${CMAKE_SOURCE_DIR}/src/native_subsystems.cpp"
@@ -410,9 +415,9 @@ if(KARTPAD_PROFILE STREQUAL "retro-rewind")
   endif()
   target_sources(kartpad_full PRIVATE $<TARGET_OBJECTS:mkw_retro_rewind_functions>)
 endif()
-# The guarded vector kernels preserve the translated FP rounding/NI behavior.
-# Override the product's broader fast-math flags for this compilation unit.
-set_source_files_properties("${CMAKE_SOURCE_DIR}/src/native_vector.cpp"
+# These replace translated code and must round and flush exactly as it does:
+# override the product's broader fast-math flags for them.
+set_source_files_properties("${CMAKE_SOURCE_DIR}/src/native_matrix.cpp"
     "${CMAKE_SOURCE_DIR}/src/native_subsystems.cpp"
     "${CMAKE_SOURCE_DIR}/src/scalar_fp_cold.cpp"
     "${_NATIVE_SCENE_REGION}"
@@ -638,10 +643,9 @@ if(_PGO_FLAGS AND KARTPAD_PGO_ALL)
   foreach(_pgo_target kartpad_full mkw_runtime_common kartpad_switch_shim ${_pgo_renderer} aurora_core aurora_gx aurora_gd
                       aurora_main aurora_os aurora_pad aurora_dvd aurora_mtx aurora_card aurora_ms aurora_vi aurora_si)
     if(TARGET ${_pgo_target})
+      # Not -fsplit-machine-functions: LLVM 19 writes no unwind state for the part it moves away, so an exception never
+      # gets through one to its handler (a key missing in Config.toml hung the start). Translated code catches none.
       target_compile_options(${_pgo_target} PRIVATE ${_PGO_FLAGS})
-      if(KARTPAD_SPLIT_FUNCTIONS)
-        target_compile_options(${_pgo_target} PRIVATE -fsplit-machine-functions)
-      endif()
     endif()
   endforeach()
 endif()

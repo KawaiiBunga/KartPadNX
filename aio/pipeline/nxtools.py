@@ -139,7 +139,7 @@ def module_name_object(name, workdir, clang):
     return obj
 
 
-def lld_linker_script(switch_ld, out_file):
+def lld_linker_script(switch_ld, out_file, ordered=False):
     """libnx's switch.ld, adapted for lld:
     - a PT_TLS header over .tdata/.tbss. GNU ld derives local-exec TLS offsets from the first
       TLS section without one; lld needs the segment, and gives the same offsets from it.
@@ -147,7 +147,10 @@ def lld_linker_script(switch_ld, out_file):
     - .relr.dyn takes only .relr.dyn: lld also has an internal .relr.auth.dyn (pointer
       authentication, unused here) that the original *(.relr.*) glob would pull in.
     - .main.tls (the main thread's TLS reservation, only `. +=`) is typed NOBITS, as GNU ld
-      makes it; lld would make it PROGBITS and write all of .bss into the file."""
+      makes it; lld would make it PROGBITS and write all of .bss into the file.
+    - ordered (a section ordering file is in use): one input pattern for all code. lld orders the
+      sections of each pattern by itself, so the separate patterns for .text.unlikely, .text.hot
+      and so on would split the order into five; GNU ld puts the listed sections first."""
     text = Path(switch_ld).read_text(encoding='utf-8')
     edits = [
         (r'(dyn\s+PT_DYNAMIC;)', r'\1\n\ttls    PT_TLS;'),
@@ -156,6 +159,8 @@ def lld_linker_script(switch_ld, out_file):
         (r'(\.tbss\s*:\s*\{[^}]*\}\s*):data', r'\1:data :tls'),
         (r'(\.main\.tls\s+ALIGN\(MAX\(ALIGNOF\(\.tdata\),\s*ALIGNOF\(\.tbss\)\)\))\s*:', r'\1 (TYPE=SHT_NOBITS) :'),
     ]
+    if ordered:
+        edits.append((r'(?:[ \t]*\*\(\.text\.(?:unlikely|exit|startup|hot) [^)]*\)\n){4}', ''))
     for pattern, repl in edits:
         text, n = re.subn(pattern, repl, text, count=1)
         if n != 1:
@@ -212,6 +217,7 @@ def tool_link(argv):
 
     # --section-ordering-file is a GNU ld 2.43 option; lld orders by symbol.
     fixed = []
+    ordered = False
     k = 0
     tmp = Path(tempfile.mkdtemp(prefix='kpnx-link-'))
     while k < len(user):
@@ -224,6 +230,7 @@ def tool_link(argv):
             count = section_order_to_symbols(path, sym_file)
             print(f'nxtools link: {count} hot functions ordered from {Path(path).name}', flush=True)
             fixed += ['--symbol-ordering-file=' + str(sym_file), '--no-warn-symbol-ordering']
+            ordered = True
         elif u in ('-Map',):
             fixed += ['-Map', user[k + 1]]
             k += 1
@@ -240,7 +247,7 @@ def tool_link(argv):
         # not needed by the NRO loader; lld already resolves undefined weak symbols to 0 in a
         # PIE without shared libraries (-z nodynamic-undefined-weak); --require-defined=main
         # becomes --undefined=main (crt0 references main, so a missing one still fails).
-        script = lld_linker_script(dkp / 'libnx' / 'switch.ld', tmp / 'switch-lld.ld')
+        script = lld_linker_script(dkp / 'libnx' / 'switch.ld', tmp / 'switch-lld.ld', ordered)
         cmd += ['-T', str(script), '-pie', '--no-dynamic-linker',
                 '--gc-sections', '-z', 'text', '-z', 'now',
                 '-z', 'pack-relative-relocs', '--build-id=sha1', '--undefined=main']

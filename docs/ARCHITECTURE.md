@@ -107,6 +107,7 @@ Input settings live in `sdmc:/switch/kartpad/controls.cfg`, edited from the port
 | `p<N>.<style>.<input> = <button>` | player N's physical input sends that Classic Controller button (`none`, `a`, `b`, `x`, `y`, `l`, `r`, `zl`, `zr`, `plus`, `minus`, `up`, `down`, `left`, `right`). Styles: `pro`, `pair`, `sideways` (one Joy-Con), `handheld` |
 | `p<N>.<style>.steer = right` | steer with the right stick (not for `sideways`) |
 | `p<N>.motion = on` | motion controls for player N, whatever controller they hold. Off by default. (`p<N>.sideways.motion = on` from the first builds is read the same way) |
+| `p<N>.vibration = off`, `weak` or `strong` | how strongly player N's controller vibrates; `normal` without the line |
 
 With motion controls on, the player's controller (Pro Controller, Joy-Con pair, handheld, or one
 Joy-Con sideways) reaches the game as a sideways Wii Remote (`WPADProbe` reports a core remote,
@@ -118,6 +119,13 @@ the same race use (A → 2 accelerate, B → 1 brake, R → B drift, L → +Cont
 look behind, +/−), the D-pad buttons (on one Joy-Con, the stick press) send a shake, and the stick
 is the +Control Pad (menus; items in a race). There is no tilt deadzone or sensitivity setting:
 the game applies its own Wii Wheel curve to the accelerometer.
+
+Vibration is the game's own: `WPADControlMotor` switches player N's Wii Remote motor on and off, up
+to once per frame, and a thread in `input_switch.cpp` turns that into the amplitude of the
+controller's actuators. The game gives a Classic Controller none (the motor would be in the remote
+the player isn't holding), so once StaticR.rel is loaded wpad.cpp swaps the `HasRumble` entry in the
+vtable of `Input::WiiController` for a function that returns true. The console's own vibration setting still
+applies on top.
 
 ## Graphics
 

@@ -130,7 +130,7 @@ uint32_t image_slot_alloc();      // a free slot at or above kReservedImages; 0 
 void image_slot_free(uint32_t slot);
 // A sampler slot for this sampler (key: a hash of it), written now if new; slots are kept by key and
 // the least recently used one is reused when all are taken (kSamplerNearestClamp if none can be).
-uint32_t sampler_slot(const DkSampler& sampler, uint64_t key);
+uint32_t sampler_slot(const DkSampler& sampler, uint64_t key, uint32_t& last);
 struct DescriptorStats {
     uint64_t imageWrites = 0, samplerWrites = 0, samplerEvictions = 0;
     uint32_t imagesUsed = 0, samplersUsed = 0;

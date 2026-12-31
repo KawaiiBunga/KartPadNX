@@ -246,6 +246,33 @@ void slot_prewait(uint64_t frame) {
     note_gpu_wait(t0);
 }
 
+// dkCmdBufClear of deko3d 0.5.0 keeps only the newest of the frame's 1 KiB control chunks and loses the rest (3 KiB a
+// frame in a 4-player race: out of memory after hours). This puts them on the command buffer's free list first. The
+// offsets are those of the library's CmdBuf (device 0, cbAddMem 16, m_ctrlChunkCur 32, m_ctrlChunkFree 40).
+static void clear_commands() {
+    struct ControlChunk {
+        ControlChunk* next;
+        size_t size;
+    };
+    char* const c = reinterpret_cast<char*>(R.cmd);
+    static const bool known = *reinterpret_cast<DkDevice*>(c) == R.device &&
+                              *reinterpret_cast<DkCmdBufAddMemFunc*>(c + 16) == add_cmd_memory;
+    if (known) {
+        ControlChunk* const newest = *reinterpret_cast<ControlChunk**>(c + 32);
+        ControlChunk*& unused = *reinterpret_cast<ControlChunk**>(c + 40);
+        if (newest && newest->next) {
+            ControlChunk* last = newest->next;
+            while (last->next) last = last->next;
+            last->next = unused;
+            unused = newest->next;
+        }
+    } else {
+        static bool logged = false;
+        if (!std::exchange(logged, true)) dklog("deko3d's command buffer has another layout: control chunks are not reused");
+    }
+    dkCmdBufClear(R.cmd);
+}
+
 void frame_begin(uint64_t frame) {
     g_slot = uint32_t(frame % kFrames);
     Slot& s = g_slots[g_slot];
@@ -309,7 +336,7 @@ void frame_begin(uint64_t frame) {
     s.streamUsed = 0;
     // dkCmdBufClear rewinds to the start of the memory fed last (deko3d 0.5.0 keeps it), which belongs
     // to the previous frame: feed this slot's first chunk explicitly (as deko_examples' CCmdMemRing)
-    dkCmdBufClear(R.cmd);
+    clear_commands();
     dkCmdBufAddMemory(R.cmd, g_cmdMem, g_slot * kCmdSliceSize, kCmdChunk);
     list_start_barrier();
     s.cmdUsed = kCmdChunk;
@@ -512,7 +539,10 @@ void sched_report() {
 
 static std::atomic<bool> g_codeWritten{false};
 
-bool code_take_written() { return g_codeWritten.exchange(false, std::memory_order_acq_rel); }
+// Asked before every draw: the exchange only when there is something to take.
+bool code_take_written() {
+    return g_codeWritten.load(std::memory_order_relaxed) && g_codeWritten.exchange(false, std::memory_order_acq_rel);
+}
 
 void code_make_visible() {
     if (!code_take_written()) return;

@@ -23,6 +23,8 @@
 #include "aurora/dk_objects.hpp"
 #include "dk.h"
 #include "dk_aurora.h"
+#include <utility>
+#include <compare>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -119,13 +121,13 @@ struct Allocation {
     if (mem)
       block_free_deferred(mem.block);
   }
-  bool ready() {
+  bool ready(int64_t timeoutNs = 0) {
     // Recording SignalFence leaves an empty fence, or the completed fence from
     // the previous use, untouched. Only QueueSubmit populates its new value.
     // Polling it before that submit can wrongly recycle an upload still named
     // by queued GPU copies and replace its bytes with a later upload.
     return !pending || (submit_stats().submits >= pendingAfterSubmit &&
-                        dkFenceWait(&fence, 0) == DkResult_Success);
+                        dkFenceWait(&fence, timeoutNs) == DkResult_Success);
   }
   void used() {
     pendingAfterSubmit = submit_stats().submits + 1;
@@ -147,26 +149,47 @@ void retire_uploads();
 struct Buffer {
   Block mem; // alias of active->mem; stable GPU buffers do not rotate
   std::shared_ptr<Allocation> active;
-  std::vector<std::shared_ptr<Allocation>> versions;
+  std::vector<std::shared_ptr<Allocation>> versions;  // the one used last at the end
   uint64_t size = 0, usage = 0;
   int refs = 1;
   void prepare_map() {
     // A recorded copy pins its exact generation. Reuse a generation only after
     // both CPU command ownership and the native copy fence have released it.
-    for (auto &a : versions) {
-      const long ownRefs = a == active ? 2 : 1;
-      if (a.use_count() == ownRefs && a->ready()) {
-        active = a;
-        mem = a->mem;
-        return;
-      }
+    const auto released = [this](const auto &a) { return a.use_count() == (a == active ? 2 : 1); };
+    auto it = std::find_if(versions.begin(), versions.end(), [&](auto &a) { return released(a) && a->ready(); });
+    // Two each are enough while the GPU keeps up. Behind the unpaced first frames it does not, and unbounded
+    // generations (12 on a console, 18 beside a busy emulator) used up the memory: let the game wait instead.
+    if (it == versions.end() && versions.size() > 1 && released(versions.front())) {
+      submit_readback("staging generation");
+      if (versions.front()->ready(2'000'000'000))
+        it = versions.begin();
     }
-    active = allocation(size, "mapped staging generation");
-    versions.push_back(active);
+    if (it == versions.end())
+      it = versions.insert(it, allocation(size, "mapped staging generation"));
+    std::rotate(it, it + 1, versions.end());
+    active = versions.back();
     mem = active->mem;
   }
 };
 extern std::unordered_map<WGPUBuffer, std::shared_ptr<Buffer>> buffers;
+
+// Bind groups, pipelines, command encoders and passes are objects of this adapter: the wgpu handle is the
+// struct's address. No Dawn object, no lookup and no lock is behind them, only a reference count.
+template <class T> inline void drop(T *object) {
+  if (object->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    delete object;
+}
+// A recorded command's reference to such an object.
+template <class T> struct Kept {
+  T *object;
+  explicit Kept(T *o) : object(o) { o->refs.fetch_add(1, std::memory_order_relaxed); }
+  Kept(Kept &&other) noexcept : object(std::exchange(other.object, nullptr)) {}
+  Kept(const Kept &) = delete;
+  ~Kept() {
+    if (object)
+      drop(object);
+  }
+};
 
 // Bind groups (backend_objects.cpp).
 struct Binding {
@@ -178,17 +201,39 @@ struct Binding {
   wgpu::Sampler sampler;
 };
 struct Group {
+  std::atomic<int> refs{1};
   std::vector<Binding> entries;
-  int refs = 1;
+  std::array<uint8_t, 32> index{};  // binding number -> entry + 1; larger numbers are searched
+  Binding *find(uint32_t binding) {
+    if (binding < index.size())
+      return index[binding] ? &entries[index[binding] - 1] : nullptr;
+    for (auto &e : entries)
+      if (e.binding == binding)
+        return &e;
+    return nullptr;
+  }
 };
-extern std::unordered_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
+inline Group *group(WGPUBindGroup h) { return reinterpret_cast<Group *>(h); }
 
 // Native shader stages and pipelines (backend_pipelines.cpp).
 struct Stage {
   ShaderEntry *shader = nullptr;
   std::vector<SlotBinding> slots;
 };
+// A block of state as deko3d command words, and what a pipeline's slots read, by bind group. Both are
+// interned (backend_commands.cpp): equal ones have one address, so "nothing changed" is a pointer compare.
+using Words = std::vector<uint32_t>;
+struct PlanSlot {
+  uint8_t stage;  // 0 vertex, 1 fragment
+  SlotBinding::Kind kind;
+  uint8_t slot, group, samplerGroup;
+  uint32_t binding, samplerBinding;
+  auto operator<=>(const PlanSlot &) const = default;
+};
+constexpr uint32_t kGroups = 4;
+using BindingPlan = std::array<std::vector<PlanSlot>, kGroups>;
 struct Pipeline {
+  std::atomic<int> refs{1};
   std::string label;
   Stage vs, fs;
   DkRasterizerState raster{};
@@ -200,83 +245,83 @@ struct Pipeline {
   DkPrimitive topology = DkPrimitive_Triangles;
   std::vector<DkVtxAttribState> attributes;
   std::vector<DkVtxBufferState> vertexStates;
-  int refs = 1;
+  // Made at the pipeline's first draw (render thread): shaders, rasterizer, depth, colour, vertex input.
+  std::array<const Words *, 5> words{};
+  const BindingPlan *plan = nullptr;
 };
-extern std::unordered_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
+inline Pipeline *pipeline(WGPURenderPipeline h) { return reinterpret_cast<Pipeline *>(h); }
 
-// Recorded commands and the draw state they replay into (backend_commands.cpp).
+// Recorded commands and the draw state they replay into (backend_commands.cpp). One thread records into an
+// encoder at a time (WebGPU's own rule), so recording takes no lock.
 using Commands = CommandArena;
-extern std::unordered_map<WGPUCommandEncoder, std::shared_ptr<Commands>> encoders;
-extern std::unordered_map<WGPUCommandEncoder, int> encoderRefs;
-extern std::unordered_map<WGPUCommandBuffer, std::pair<std::shared_ptr<Commands>, int>> commands;
-struct Pass {
-  std::shared_ptr<Commands> commands;
-  wgpu::TextureView target;
+struct Encoder {  // also the command buffer it finishes into
+  std::atomic<int> refs{1};
+  Commands commands;
+};
+inline Encoder *encoder(WGPUCommandEncoder h) { return reinterpret_cast<Encoder *>(h); }
+struct BeginPass {
+  wgpu::TextureView view, depth;
   std::string label;
-  // The group handle last recorded per index and the groupGeneration it was recorded under: binding
-  // the same handle again records only its dynamic offsets (Aurora rebinds the uniform group per draw).
-  std::array<WGPUBindGroup, 4> lastGroups{};
-  std::array<uint64_t, 4> lastGroupsGeneration{};
+  WGPUColor color{};
+  float z = 1;
+  bool clear = false, clearDepth = false;
   // Set at End when nothing in the pass touches the GPU (no draw or clear): its begin and end are then
   // skipped at replay, which drops their barrier (perf.cfg gpu_skip_empty_passes, default 1).
-  std::shared_ptr<bool> skip;
+  bool skip = false;
+  void operator()();
+};
+struct Pass {
+  std::atomic<int> refs{1};
+  Kept<Encoder> encoder;
+  BeginPass *begin;  // in the encoder's commands
+  // The group last recorded per index: the commands hold a reference to it, so the same address is the
+  // same group and needs no second one (Aurora rebinds the uniform group per draw).
+  std::array<Group *, kGroups> lastGroups{};
   bool work = false;
 };
-extern std::unordered_map<WGPURenderPassEncoder, Pass> passes;
-// Bumped whenever a bind group is created or dropped (backend_objects.cpp), so a handle Dawn reuses
-// for a new group never matches Pass::lastGroups.
-extern uint64_t groupGeneration;
-// The last pass looked up by handle (under mutex); reset when that pass ends.
-extern WGPURenderPassEncoder lastPassHandle;
-extern Pass *lastPass;
+inline Pass *pass(WGPURenderPassEncoder h) { return reinterpret_cast<Pass *>(h); }
 struct BoundGroup {
-  std::shared_ptr<Group> group;
+  Group *group = nullptr;
   std::array<uint32_t, 8> offsets{};
 };
-struct State {
-  BindingCache bindings;
-  std::shared_ptr<Pipeline> pipeline;
-  std::array<BoundGroup, 4> groups;
-  // Groups set or changed since bind_stage last ran (bit per group), and the binding-cache generation
-  // it ran under: a draw whose groups are unchanged skips the slot walk (texture/sampler lookups).
-  uint32_t dirtyGroups = ~0u;
-  uint32_t boundBindingGeneration = 0;
-  Pipeline *boundPipeline = nullptr;
-  bool splitAlphaDirty = false;
-  std::shared_ptr<Buffer> index;
+// Plain pointers: the command list being replayed keeps everything alive.
+struct PassState {
+  Pipeline *pipeline = nullptr, *boundPipeline = nullptr;
+  std::array<const Words *, 5> words{};  // as last sent
+  const BindingPlan *plan = nullptr;
+  std::array<BoundGroup, kGroups> groups;
+  uint32_t dirtyGroups = 0;  // groups set or changed since bind_slots last ran (bit per group)
+  Buffer *index = nullptr;
   uint64_t indexOffset = 0;
   DkIdxFormat indexFormat = DkIdxFormat_Uint16;
   uint64_t draws = 0;
-  wgpu::TextureView target, depthTarget;
+  View *target = nullptr, *depthTarget = nullptr;
   DkViewport viewport{};
   DkScissor scissor{};
   std::string passLabel;  // perf.cfg gpu_timing 2: the per-draw report names the pass
 };
-extern State state;
-template <class F> void record(WGPUCommandEncoder e, F &&f) {
-  Lock l(mutex);
-  required(encoders, e, __func__)->emplace_back(std::forward<F>(f));
-}
-inline Pass &pass_for(WGPURenderPassEncoder p) {
-  if (p != lastPassHandle) {
-    lastPass = &required(passes, p, "render pass command");
-    lastPassHandle = p;
+struct State : PassState {
+  BindingCache bindings;
+  // Nothing is carried across render passes: copies and other native helpers run between them.
+  void reset() {
+    static_cast<PassState &>(*this) = {};
+    bindings.invalidate();
   }
-  return *lastPass;
+};
+extern State state;
+template <class F> auto &record(WGPUCommandEncoder e, F &&f) {
+  return encoder(e)->commands.emplace_back(std::forward<F>(f));
 }
 template <class F> void record_pass(WGPURenderPassEncoder p, F &&f) {
-  Lock l(mutex);
-  pass_for(p).commands->emplace_back(std::forward<F>(f));
+  pass(p)->encoder.object->commands.emplace_back(std::forward<F>(f));
 }
 // For commands that make the GPU write: the pass is not empty.
 template <class F> void record_pass_work(WGPURenderPassEncoder p, F &&f) {
-  Lock l(mutex);
-  auto &pass = pass_for(p);
-  pass.work = true;
-  pass.commands->emplace_back(std::forward<F>(f));
+  pass(p)->work = true;
+  record_pass(p, std::forward<F>(f));
 }
 
-// Owned references to Dawn objects a recorded command uses.
+// Owned references to the textures, views and samplers a recorded command uses.
 inline wgpu::Texture keep(WGPUTexture t) {
   wgpuTextureAddRef(t);
   return wgpu::Texture::Acquire(t);
@@ -310,20 +355,5 @@ REAL(WGPUBindGroupLayout, wgpuDeviceCreateBindGroupLayout,
      (WGPUDevice, const WGPUBindGroupLayoutDescriptor *));
 REAL(void, wgpuBindGroupLayoutAddRef, (WGPUBindGroupLayout));
 REAL(void, wgpuBindGroupLayoutRelease, (WGPUBindGroupLayout));
-REAL(WGPURenderPipeline, wgpuDeviceCreateRenderPipeline,
-     (WGPUDevice, const WGPURenderPipelineDescriptor *));
-REAL(void, wgpuRenderPipelineAddRef, (WGPURenderPipeline));
-REAL(void, wgpuRenderPipelineRelease, (WGPURenderPipeline));
-REAL(WGPUCommandEncoder, wgpuDeviceCreateCommandEncoder,
-     (WGPUDevice, const WGPUCommandEncoderDescriptor *));
-REAL(void, wgpuCommandEncoderRelease, (WGPUCommandEncoder));
-REAL(void, wgpuCommandEncoderAddRef, (WGPUCommandEncoder));
-REAL(WGPUCommandBuffer, wgpuCommandEncoderFinish,
-     (WGPUCommandEncoder, const WGPUCommandBufferDescriptor *));
-REAL(void, wgpuCommandBufferAddRef, (WGPUCommandBuffer));
-REAL(void, wgpuCommandBufferRelease, (WGPUCommandBuffer));
-REAL(WGPURenderPassEncoder, wgpuCommandEncoderBeginRenderPass,
-     (WGPUCommandEncoder, const WGPURenderPassDescriptor *));
-REAL(void, wgpuRenderPassEncoderEnd, (WGPURenderPassEncoder));
 REAL(void, wgpuQueueSubmit, (WGPUQueue, size_t, const WGPUCommandBuffer *));
 }

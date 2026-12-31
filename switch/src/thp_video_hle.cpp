@@ -261,6 +261,12 @@ bool TryNativeDecode(CpuContext* ctx, const char*& reason) {
 // GNU --wrap redirects translated direct calls and registration pointers, while
 // retaining the unchanged PPC implementation for unsupported frames/call sites.
 extern "C" void __wrap_func_801B3BAC(CpuContext* ctx) {
+    // Translated calls store no return address for callees that ignore it (elide-call-lr-stores.py): the one this
+    // decoder checks must not be there still when another caller comes.
+    struct ForgetCaller {
+        CpuContext* ctx;
+        ~ForgetCaller() { ctx->lr = 0; }
+    } forgetCaller{ctx};
     const char* reason = "native decoder exception";
     try {
         if (TryNativeDecode(ctx, reason)) return;

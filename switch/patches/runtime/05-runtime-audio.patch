@@ -1442,7 +1442,7 @@ diff --git a/runtime/src/hle/audio/ax_internal.h b/runtime/src/hle/audio/ax_inte
                  m_current += 2;
                  step += 2;
              }
-@@ -603,14 +618,24 @@
+@@ -603,24 +618,148 @@
          // 30-bit ARAM address plus the 0x80000000 write flag.
          m_current &= 0xbfffffffu;
  
@@ -1459,6 +1459,23 @@ diff --git a/runtime/src/hle/audio/ax_internal.h b/runtime/src/hle/audio/ax_inte
          return value;
      }
  
++    bool Fast() const { return m_fast; }
++
++    // Exactly `count` ReadSample calls. ADPCM decodes with the state in registers, across frame headers, as long as it
++    // is clear of the loop end and inside the resolved ARAM window; a sample that needs a decision goes through ReadSample.
++    void ReadSamples(int16_t* out, uint32_t count) {
++        const bool adpcm = m_fast && m_pb != nullptr && (m_format & 0xfu) == 0 && m_end >= 2;
++        while (count != 0) {
++            uint32_t decoded = adpcm && !m_reads_stopped ? DecodeAdpcm(out, count) : 0;
++            if (decoded == 0) {
++                *out = ReadSample();
++                decoded = 1;
++            }
++            out += decoded;
++            count -= decoded;
++        }
++    }
++
 +    // Fast path: publish the sample-fetch state to the PB once, after the voice's last
 +    // ReadSample. Only when a sample was read: Setup masks the address and predictor, so an
 +    // unconditional store could change a PB that was never advanced.
@@ -1472,7 +1489,72 @@ diff --git a/runtime/src/hle/audio/ax_internal.h b/runtime/src/hle/audio/ax_inte
      static uint8_t ReadAram8(uint32_t addr) {
          return ReadAramByte(addr);
      }
-@@ -621,6 +646,41 @@
+ 
+ private:
++    // Up to `count` samples; returns how many. None if the next one needs ReadSample.
++    uint32_t DecodeAdpcm(int16_t* out, const uint32_t count) {
++        uint32_t current = m_current;
++        if ((current >> 1) - m_window.begin >= m_window.end - m_window.begin ||
++            m_window.generation != g_aramWindowGeneration.load(std::memory_order_relaxed)) {
++            return 0;
++        }
++        // The last sample of the window is left out: the header after it is not in the window.
++        uint32_t limit = m_window.end * 2 - 1;
++        if (current < m_end - 1) {
++            limit = std::min(limit, m_end - 2);
++        } else if (current <= m_end) {
++            return 0;
++        }
++        const uint8_t* const host = m_window.host - m_window.begin;
++        uint32_t left = count;
++        int32_t yn1 = m_yn1;
++        int32_t yn2 = m_yn2;
++        while (left != 0 && current < limit) {
++            uint32_t run = std::min({left, 16u - (current & 15u), limit - current});
++            left -= run;
++            const uint8_t* from = host + (current >> 1);
++            const bool lowFirst = (current & 1u) != 0;
++            current += run;
++            const int16_t* const coefs = &m_pb->adpcm.coefs[(m_pred_scale >> 4 & 7u) * 2];
++            const int32_t coef1 = coefs[0];
++            const int32_t coef2 = coefs[1];
++            const uint32_t shift = m_pred_scale & 0xfu;
++            const auto decode = [&](int32_t nibble) {
++                int32_t value = (nibble << shift) + ((0x400 + coef2 * yn2 + coef1 * yn1) >> 11);
++                if (value != static_cast<int16_t>(value)) [[unlikely]] {
++                    value = value < 0 ? -0x8000 : 0x7fff;
++                }
++                yn2 = yn1;
++                yn1 = value;
++                *out++ = static_cast<int16_t>(value);
++            };
++            const auto low = [](uint8_t byte) { return static_cast<int8_t>(byte << 4) >> 4; };
++            const auto high = [](uint8_t byte) { return static_cast<int8_t>(byte) >> 4; };
++            if (lowFirst) {
++                decode(low(*from++));
++                --run;
++            }
++            for (; run >= 2; run -= 2, ++from) {
++                decode(high(*from));
++                decode(low(*from));
++            }
++            if (run != 0) {
++                decode(high(*from));
++            }
++            if ((current & 15u) == 0) {
++                m_pred_scale = host[current >> 1] & 0x7fu;
++                current += 2;
++            }
++        }
++        m_current = current;
++        m_yn1 = static_cast<int16_t>(yn1);
++        m_yn2 = static_cast<int16_t>(yn2);
++        m_dirty = true;
++        return count - left;
++    }
++
+     void SetYn2(int16_t yn2) {
+         m_yn2 = yn2;
          m_reads_stopped = false;
      }
  
@@ -1514,7 +1596,7 @@ diff --git a/runtime/src/hle/audio/ax_internal.h b/runtime/src/hle/audio/ax_inte
      uint16_t CurrentRawSample() const {
          const uint16_t size = m_format & 3u;
          if (size == 0) {
-@@ -646,6 +706,9 @@
+@@ -646,6 +785,9 @@
      int16_t m_yn2 = 0;
      uint16_t m_pred_scale = 0;
      bool m_reads_stopped = false;
@@ -1543,7 +1625,7 @@ diff --git a/runtime/src/hle/audio/ax_memory.cpp b/runtime/src/hle/audio/ax_memo
 diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 --- a/runtime/src/hle/audio/ax_mix.cpp
 +++ b/runtime/src/hle/audio/ax_mix.cpp
-@@ -1,1593 +1,2127 @@
+@@ -1,1593 +1,2240 @@
 -#include "ax_dsp.h"
 -
 -#include "ax_internal.h"
@@ -3757,10 +3839,15 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +
 +    void SetupProcessing(uint32_t initAddr) {
 +        const AXBuffers buffers = MixBuffers();
++        // One address lookup for the whole block; per value only where it is not contiguous.
++        const uint8_t* const host = MixResolveRange(initAddr, buffers.size() * 6);
++        const auto read16 = [&](size_t offset) -> uint32_t {
++            return host != nullptr ? static_cast<uint32_t>(host[offset] << 8 | host[offset + 1])
++                                   : MixRead16(initAddr + static_cast<uint32_t>(offset));
++        };
 +        for (size_t i = 0; i < buffers.size(); ++i) {
-+            const uint32_t value = (MixRead16(initAddr + static_cast<uint32_t>(i * 6)) << 16) |
-+                                   MixRead16(initAddr + static_cast<uint32_t>(i * 6 + 2));
-+            const int16_t delta = static_cast<int16_t>(MixRead16(initAddr + static_cast<uint32_t>(i * 6 + 4)));
++            const uint32_t value = (read16(i * 6) << 16) | read16(i * 6 + 2);
++            const int16_t delta = static_cast<int16_t>(read16(i * 6 + 4));
 +            const int count = (i < kAxRegularBusCount ? 32 : 6) * 3;
 +            if (value == 0) {
 +                std::fill(buffers[i], buffers[i] + count, 0);
@@ -3774,11 +3861,16 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +    }
 +
 +    void AddToLR(uint32_t addr, bool neg) {
-+        for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
-+            int32_t value = static_cast<int32_t>(MixRead32(addr + i * 4));
-+            if (neg) {
-+                value = -value;
++        std::array<int32_t, kAxSamplesPerFrame> values;
++        if (const uint8_t* const host = MixResolveRange(addr, sizeof(values))) {
++            AxMixKernels::LoadBigEndian32(values.data(), host, values.size());
++        } else {
++            for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
++                values[i] = static_cast<int32_t>(MixRead32(addr + i * 4));
 +            }
++        }
++        for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
++            const int32_t value = neg ? -values[i] : values[i];
 +            m_bus[kBusMainL][i] += value;
 +            m_bus[kBusMainR][i] += value;
 +        }
@@ -4134,6 +4226,18 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +        uint32_t count = 0;
 +        uint32_t guard = 0;
 +        while (pbAddr && guard++ < 256) {
++            constexpr size_t kHeadBytes = offsetof(AXPBWii, running) + sizeof(uint16_t);
++            static_assert(offsetof(AXPBWii, next_pb_hi) < kHeadBytes && offsetof(AXPBWii, next_pb_lo) < kHeadBytes);
++            if (const uint8_t* const pb = MixResolveRange(pbAddr, kHeadBytes)) {
++                const auto read16 = [pb](size_t offset) {
++                    return static_cast<uint16_t>(pb[offset] << 8 | pb[offset + 1]);
++                };
++                if (read16(offsetof(AXPBWii, running)) == 1) {
++                    running[count++] = pbAddr;
++                }
++                pbAddr = Hilo(read16(offsetof(AXPBWii, next_pb_hi)), read16(offsetof(AXPBWii, next_pb_lo)));
++                continue;
++            }
 +            if (MixRead16(pbAddr + offsetof(AXPBWii, running)) == 1) {
 +                running[count++] = pbAddr;
 +            }
@@ -4325,6 +4429,11 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +                                  static_cast<uint16_t>(bytes[i * 2 + 1]);
 +            m_coeffs[i] = static_cast<int16_t>(word);
 +        }
++        for (size_t i = 0; i < m_coeffs.size(); i += 4) {  // or the resampler's sums would not fit 32 bits
++            if (std::abs(m_coeffs[i]) + std::abs(m_coeffs[i + 1]) + std::abs(m_coeffs[i + 2]) + std::abs(m_coeffs[i + 3]) > 0xffff) {
++                throw std::runtime_error("Bundled Wii DSP coefficient ROM is damaged: " + path.string());
++            }
++        }
 +        m_hasCoeffs = true;
 +    }
 +
@@ -4372,11 +4481,7 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +                                  size_t byteCount) {
 +        if (const uint8_t* guest =
 +                MixResolveRange(addr + static_cast<uint32_t>(guestOffset), byteCount)) {
-+            for (size_t i = 0; i < byteCount; i += sizeof(uint16_t)) {
-+                uint16_t value = 0;
-+                std::memcpy(&value, guest + i, sizeof(value));
-+                *reinterpret_cast<uint16_t*>(dst + structOffset + i) = MemoryInline::ByteSwap16(value);
-+            }
++            AxMixKernels::CopySwapped16(reinterpret_cast<uint8_t*>(dst + structOffset), guest, byteCount);
 +            return;
 +        }
 +        for (size_t i = 0; i < byteCount; i += sizeof(uint16_t)) {
@@ -4389,10 +4494,7 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +                                  size_t byteCount) {
 +        if (uint8_t* guest =
 +                MixResolveRange(addr + static_cast<uint32_t>(guestOffset), byteCount)) {
-+            for (size_t i = 0; i < byteCount; i += sizeof(uint16_t)) {
-+                BigEndian::Write16(
-+                    guest + i, *reinterpret_cast<const uint16_t*>(src + structOffset + i));
-+            }
++            AxMixKernels::CopySwapped16(guest, reinterpret_cast<const uint8_t*>(src + structOffset), byteCount);
 +            return;
 +        }
 +        for (size_t i = 0; i < byteCount; i += sizeof(uint16_t)) {
@@ -4619,8 +4721,14 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +        }
 +        Accelerator accel;
 +        accel.Setup(&pb);
-+        std::array<int16_t, kAxSamplesPerFrame> samples{};
-+        Resample(accel, pb, samples.data(), count, coeffs);
++        std::array<int16_t, kAxSamplesPerFrame> samples;
++        // Half of a race's voices reach no bus: they only play on.
++        const bool heard = control != 0 || pb.remote || pb.lpf.on || (newFilter && pb.biquad.on);
++        Resample(accel, pb, samples.data(), count, coeffs, heard);
++        if (!heard) {
++            pb.vol_env.cur_volume = static_cast<int16_t>(pb.vol_env.cur_volume + pb.vol_env.cur_volume_delta * static_cast<int32_t>(count));
++            return;
++        }
 +        // Same wrapping 16-bit ramp as MixAdd, minus the accumulate. The two's
 +        // complement wrap of the int16 envelope is bit-identical to the uint16
 +        // wrap the kernel performs, so the value stored back is unchanged.
@@ -4761,17 +4869,104 @@ diff --git a/runtime/src/hle/audio/ax_mix.cpp b/runtime/src/hle/audio/ax_mix.cpp
 +        return pos & 0xffffu;
 +    }
 +
++    // ResampleAudio for a voice, reading its input in one go: the number of samples a frame consumes is
++    // known up front, so the four-tap window is a pointer into them instead of a ring. Returns false
++    // (nothing read) for the cases left to ResampleAudio: 1:1 sources and extreme pitches. A voice that is not
++    // heard gets no output.
++    static constexpr uint32_t kBulkResampleMax = 1024;
++    static bool ResampleVoiceBulk(Accelerator& accel, AXPBWii& pb, int16_t* out, uint32_t count,
++                                  const int16_t* coeffs, bool heard) {
++        const uint32_t ratio = Hilo(pb.src.ratio_hi, pb.src.ratio_lo);
++        const uint64_t total = (pb.src.cur_addr_frac + static_cast<uint64_t>(ratio) * count) >> 16;
++        if (!accel.Fast() || pb.src_type > 1 || total > kBulkResampleMax) {
++            return false;
++        }
++        std::array<int16_t, 4 + kBulkResampleMax> input;
++        std::memcpy(input.data(), pb.src.last_samples, sizeof(int16_t) * 4);
++        accel.ReadSamples(input.data() + 4, static_cast<uint32_t>(total));
++        uint32_t pos = pb.src.cur_addr_frac;
++        if (!heard) {
++            pos += ratio * count;
++        } else if (coeffs && pb.src_type == 0) {
++#if MKW_AX_MIX_NEON
++            AxMixKernels::ResampleFourTapNeon(out, count, input.data(), coeffs, pos, ratio);
++            pos += ratio * count;
++#else
++            for (uint32_t i = 0; i < count; ++i) {
++                pos += ratio;
++                const int16_t* s = input.data() + (pos >> 16);
++                const int16_t* c = coeffs + (((pos & 0xffffu) >> 9) << 2);
++                const int64_t sum = int64_t{s[0]} * c[0] + int64_t{s[1]} * c[1] + int64_t{s[2]} * c[2] +
++                                    int64_t{s[3]} * c[3];
++                out[i] = ClampS16(sum >> 15);
++            }
++#endif
++        } else {
++            for (uint32_t i = 0; i < count; ++i) {
++                pos += ratio;
++                const int16_t* s = input.data() + (pos >> 16);
++                const uint16_t frac = pos & 0xffffu;
++                out[i] = frac == 0 ? s[0]
++                                   : static_cast<int16_t>((s[0] * static_cast<uint16_t>(-frac) + s[1] * frac) >> 16);
++            }
++        }
++        std::memcpy(pb.src.last_samples, input.data() + total, sizeof(int16_t) * 4);
++        pb.src.cur_addr_frac = static_cast<uint16_t>(pos);
++        return true;
++    }
++
++    // perf.cfg `ax_bulk` (default 1); 2 also runs the per-sample path on a copy and compares.
++    static int BulkMode() {
++        static const int mode = kartpad_opt != nullptr ? kartpad_opt("ax_bulk", 1) : 0;
++        return mode;
++    }
++
 +    // `coeffs` is the DROM base; the bank is selected here, per voice, exactly
 +    // where GetInputSamples selects it.
 +    static void Resample(Accelerator& accel, AXPBWii& pb, int16_t* out, uint32_t count,
-+                         const int16_t* coeffs) {
++                         const int16_t* coeffs, bool heard) {
++        const int16_t* const bank = VoiceCoefficients(coeffs, pb.coef_select);
++        const int bulk = BulkMode();
++        if (bulk == 2) [[unlikely]] {
++            CheckBulk(pb, count, bank);
++        }
++        if (bulk != 0 && ResampleVoiceBulk(accel, pb, out, count, bank, heard)) {
++            accel.Flush();
++            return;
++        }
++        ResamplePerSample(accel, pb, out, count, bank);
++    }
++
++    static void CheckBulk(const AXPBWii& pb, uint32_t count, const int16_t* bank) {
++        static std::atomic<uint64_t> checked{0}, wrong{0};
++        AXPBWii a = pb, b = pb;
++        std::array<int16_t, kAxSamplesPerFrame> outA{}, outB{};
++        Accelerator accelA, accelB;
++        accelA.Setup(&a);
++        accelB.Setup(&b);
++        if (!ResampleVoiceBulk(accelA, a, outA.data(), count, bank, true)) {
++            return;
++        }
++        accelA.Flush();
++        ResamplePerSample(accelB, b, outB.data(), count, bank);
++        const bool bad = outA != outB || std::memcmp(&a, &b, sizeof(a)) != 0;
++        const uint64_t w = wrong.fetch_add(bad) + bad;
++        const uint64_t n = checked.fetch_add(1) + 1;
++        if ((bad && w <= 8) || (n & 0xffff) == 0) {
++            RT_LOGF(RT_TAG_AUDIO, "ax_bulk check: %llu voices, %llu wrong (type %u format %u)\n",
++                    static_cast<unsigned long long>(n), static_cast<unsigned long long>(w),
++                    static_cast<unsigned>(pb.src_type), static_cast<unsigned>(pb.audio_addr.sample_format));
++        }
++    }
++
++    static void ResamplePerSample(Accelerator& accel, AXPBWii& pb, int16_t* out, uint32_t count,
++                                  const int16_t* bank) {
 +        pb.src.cur_addr_frac = static_cast<uint16_t>(ResampleAudio(
 +            [&accel](uint32_t) {
 +                return accel.ReadSample();
 +            },
 +            out, count, pb.src.last_samples, pb.src.cur_addr_frac,
-+            Hilo(pb.src.ratio_hi, pb.src.ratio_lo), pb.src_type,
-+            VoiceCoefficients(coeffs, pb.coef_select)));
++            Hilo(pb.src.ratio_hi, pb.src.ratio_lo), pb.src_type, bank));
 +        accel.Flush();
 +    }
 +
@@ -5283,7 +5478,7 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
  namespace AxMixKernels {
  
  inline int16_t ClampToS16(int32_t value) {
-@@ -28,6 +37,91 @@
+@@ -28,6 +37,105 @@
      return static_cast<int16_t>(value);
  }
  
@@ -5354,6 +5549,20 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
 +    return volume;
 +}
 +
++// Four-tap polyphase resampling: output i lies (i + 1) * ratio after pos (both 16.16) in `input`, and the top seven
++// bits of its fraction pick the taps. Their sum fits 32 bits: LoadResamplingCoefficients makes sure.
++inline void ResampleFourTapNeon(int16_t* out, uint32_t count, const int16_t* input, const int16_t* coeffs,
++                                uint32_t pos, uint32_t ratio) {
++    const auto products = [&] {
++        pos += ratio;
++        return vmull_s16(vld1_s16(input + (pos >> 16)), vld1_s16(coeffs + (pos >> 9 & 0x7fu) * 4));
++    };
++    for (uint32_t i = 0; i < count; i += 4) {
++        const int32x4_t a = products(), b = products(), c = products(), d = products();
++        vst1_s16(out + i, vqshrn_n_s32(vpaddq_s32(vpaddq_s32(a, b), vpaddq_s32(c, d)), 15));
++    }
++}
++
 +inline void MixAccumRamp32Neon(int32_t* dst, const int32_t* src, const uint16_t* ramp,
 +                               uint32_t count) {
 +    uint32_t i = 0;
@@ -5375,7 +5584,7 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
  // MixAdd: accumulates a voice into a 32-bit mix bus through a 16-bit volume ramp, remembering the
  // last emitted sample as the de-pop value. Returns the ramp after `count` steps; `dpop` is left
  // untouched when count == 0, matching the scalar loop.
-@@ -103,6 +197,8 @@
+@@ -103,6 +211,8 @@
                             uint16_t volume, uint16_t delta, int16_t& dpop) {
  #if MKW_AX_MIX_AVX2
      return MixAddRampAvx2(out, input, count, volume, delta, dpop);
@@ -5384,7 +5593,7 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
  #else
      return MixAddRampScalar(out, input, count, volume, delta, dpop);
  #endif
-@@ -166,6 +262,8 @@
+@@ -166,6 +276,8 @@
                            uint16_t delta) {
  #if MKW_AX_MIX_AVX2
      return ScaleRampAvx2(samples, count, volume, delta);
@@ -5393,7 +5602,7 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
  #else
      return ScaleRampScalar(samples, count, volume, delta);
  #endif
-@@ -218,6 +316,8 @@
+@@ -218,6 +330,8 @@
                             uint32_t count) {
  #if MKW_AX_MIX_AVX2
      MixAccumRamp32Avx2(dst, src, ramp, count);
@@ -5402,7 +5611,33 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
  #else
      MixAccumRamp32Scalar(dst, src, ramp, count);
  #endif
-@@ -239,6 +339,24 @@
+@@ -227,6 +341,25 @@
+ // Guest mix-buffer marshalling: host int32 <-> big-endian guest words.
+ // ---------------------------------------------------------------------------
+ 
++// Parameter blocks: halfwords, either way. The two areas do not overlap.
++inline void CopySwapped16(uint8_t* dst, const uint8_t* src, size_t bytes) {
++    size_t i = 0;
++#if MKW_AX_MIX_NEON
++    for (; i + 16 <= bytes; i += 16) {
++        vst1q_u8(dst + i, vrev16q_u8(vld1q_u8(src + i)));
++    }
++    if (i != 0) {
++        i = bytes - 16;  // the rest, with some of it once more
++        vst1q_u8(dst + i, vrev16q_u8(vld1q_u8(src + i)));
++        return;
++    }
++#endif
++    for (; i < bytes; i += 2) {
++        dst[i] = src[i + 1];
++        dst[i + 1] = src[i];
++    }
++}
++
+ inline void StoreBigEndian32Scalar(uint8_t* dst, const int32_t* src, size_t count) {
+     for (size_t i = 0; i < count; ++i) {
+         BigEndian::Write32(dst + i * sizeof(uint32_t), static_cast<uint32_t>(src[i]));
+@@ -239,6 +372,24 @@
      }
  }
  
@@ -5427,7 +5662,7 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
  #if MKW_AX_MIX_AVX2
  inline __m256i ByteSwapMask32() {
      return _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-@@ -273,6 +391,8 @@
+@@ -273,6 +424,8 @@
  inline void StoreBigEndian32(uint8_t* dst, const int32_t* src, size_t count) {
  #if MKW_AX_MIX_AVX2
      StoreBigEndian32Avx2(dst, src, count);
@@ -5436,7 +5671,7 @@ diff --git a/runtime/src/hle/audio/ax_mix_kernels.h b/runtime/src/hle/audio/ax_m
  #else
      StoreBigEndian32Scalar(dst, src, count);
  #endif
-@@ -281,6 +401,8 @@
+@@ -281,6 +434,8 @@
  inline void LoadBigEndian32(int32_t* dst, const uint8_t* src, size_t count) {
  #if MKW_AX_MIX_AVX2
      LoadBigEndian32Avx2(dst, src, count);

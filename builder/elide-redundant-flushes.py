@@ -163,7 +163,7 @@ def analyze(body: list[str], exemptions: dict[int, int]) -> list[int]:
     pending_gotos: list[tuple[int, str]] = []
     pending_breaks: list[tuple[int, list]] = []
     for i, raw in enumerate(body):
-        t = raw.strip()
+        t = raw.strip().removesuffix(' // kp-private')  # declaration of a register that never reaches ctx
         if '/*' in t or 'R"' in t:
             raise Unsupported('block comment or raw string')
         if not t or t.startswith('//') or t.startswith('#'):

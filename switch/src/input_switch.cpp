@@ -15,6 +15,9 @@
 // (kTargets; A, the go button, sends 2), the D-pad buttons a shake, and the stick the remote's
 // +Control Pad.
 //
+// Vibration (pN.vibration): the game drives four Wii Remote motors (WPADControlMotor); MotorMain
+// turns that into the vibration of player N's controller.
+//
 // Reference for the target bit layout and stick scaling:
 //   ref/kartpad-main/runtime/src/android/controller_mapping.cpp
 //
@@ -23,6 +26,7 @@
 
 #include <switch.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -159,22 +163,27 @@ constexpr const char* kPlayerTexts[kPlayers] = {
 
 Mutex g_lock;  // the game's pad reads (guest thread) and the port menu (GX HLE thread)
 PadState g_pads[kPlayers]{};
-u32 g_styles[kPlayers]{};
+std::atomic<u32> g_styles[kPlayers]{};  // the motor thread reads it without g_lock
 Mapping g_mapping[kPlayers][KARTPAD_INPUT_STYLE_COUNT];
 bool g_padsReady = false;
 bool g_configuredForGame = false;
 
-// The six-axis sensor each controller style tilts with, indexed by KartPadInputStyle (one Joy-Con
-// sideways: the left one), then a lone right Joy-Con's. A Joy-Con pair uses its right Joy-Con.
+// The six-axis sensors and vibration actuators of each controller style, indexed by
+// KartPadInputStyle (one Joy-Con sideways: the left one), then a lone right Joy-Con's (DeviceOf).
+// A Joy-Con pair tilts with its right Joy-Con.
 constexpr struct {
   u32 tag;
-  s32 handles;
+  s32 sensors;
+  s32 actuators;
   const char* name;
-} kSensors[KARTPAD_INPUT_STYLE_COUNT + 1] = {
-    {HidNpadStyleTag_NpadFullKey, 1, "Pro Controller"}, {HidNpadStyleTag_NpadJoyDual, 2, "Joy-Con pair"},
-    {HidNpadStyleTag_NpadJoyLeft, 1, "left Joy-Con"},   {HidNpadStyleTag_NpadHandheld, 1, "handheld"},
-    {HidNpadStyleTag_NpadJoyRight, 1, "right Joy-Con"},
+} kDevices[KARTPAD_INPUT_STYLE_COUNT + 1] = {
+    {HidNpadStyleTag_NpadFullKey, 1, 2, "Pro Controller"}, {HidNpadStyleTag_NpadJoyDual, 2, 2, "Joy-Con pair"},
+    {HidNpadStyleTag_NpadJoyLeft, 1, 1, "left Joy-Con"},   {HidNpadStyleTag_NpadHandheld, 1, 2, "handheld"},
+    {HidNpadStyleTag_NpadJoyRight, 1, 1, "right Joy-Con"},
 };
+int DeviceOf(int style, bool leftJoyCon) {
+  return style == KARTPAD_INPUT_JOYCON_SIDEWAYS && !leftJoyCon ? KARTPAD_INPUT_STYLE_COUNT : style;
+}
 
 // Motion controls: whether each player has them on, their sensors (started the first time they are
 // read), and the button flick in progress.
@@ -187,6 +196,27 @@ struct Motion {
   u64 flickStart = 0;  // tick the flick began, 0: none
 };
 Motion g_motion[kPlayers];
+
+// Vibration strengths: controls.cfg, and the actuators' amplitude with the motor at full speed.
+constexpr struct {
+  const char* key;
+  float amplitude;
+} kVibration[] = {{"off", 0.0f}, {"weak", 0.25f}, {"normal", 0.45f}, {"strong", 0.8f}};
+constexpr int kVibrationCount = static_cast<int>(sizeof(kVibration) / sizeof(kVibration[0]));
+constexpr int kVibrationDefault = 2;
+
+struct Motor {
+  std::atomic<u64> onUntil{0};                   // system tick; the game's command, or the settings page's sample
+  std::atomic<int> strength{kVibrationDefault};  // index into kVibration
+  // The motor thread's own.
+  float speed = 0.0f;  // 0 to 1
+  u32 styles = 0;      // whose actuators these are
+  s32 actuators = 0;
+  HidVibrationDeviceHandle handle[2];
+};
+Motor g_motors[kPlayers];
+LEvent g_motorWake;
+Thread g_motorThread;
 
 struct Lock {
   Lock() { mutexLock(&g_lock); }
@@ -212,7 +242,7 @@ void InitializePads() {
   padInitialize(&g_pads[1], HidNpadIdType_No2);
   padInitialize(&g_pads[2], HidNpadIdType_No3);
   padInitialize(&g_pads[3], HidNpadIdType_No4);
-  for (u32& style : g_styles) style = 0;
+  for (auto& style : g_styles) style = 0;
 }
 
 void ResetMapping(Mapping& mapping) {
@@ -242,8 +272,9 @@ int FindTarget(const char* key) {
   return -1;
 }
 
-// controls.cfg: `p<player>.<style>.<input> = <target>`, `p<player>.<style>.steer = right` and
-// `p<player>.motion = on` (also read as `p<player>.<style>.motion = on`, the first builds' form).
+// controls.cfg: `p<player>.<style>.<input> = <target>`, `p<player>.<style>.steer = right`,
+// `p<player>.vibration = <strength>` and `p<player>.motion = on` (also read as
+// `p<player>.<style>.motion = on`, the first builds' form).
 void LoadMapping() {
   for (auto& player : g_mapping) {
     for (Mapping& mapping : player) ResetMapping(mapping);
@@ -261,6 +292,14 @@ void LoadMapping() {
       if (player < 1 || player > kPlayers) continue;
       g_motion[player - 1].on = std::strcmp(value, "on") == 0;
       ++applied;
+      continue;
+    }
+    if (std::sscanf(line, " p%u.vibration = %15[a-z]", &player, value) == 2) {
+      for (int strength = 0; strength < kVibrationCount && player >= 1 && player <= kPlayers; ++strength) {
+        if (std::strcmp(value, kVibration[strength].key) != 0) continue;
+        g_motors[player - 1].strength = strength;
+        ++applied;
+      }
       continue;
     }
     if (std::sscanf(line, " p%u.%15[a-z].%15[a-z_] = %15[a-z_]", &player, style, input, value) != 4) continue;
@@ -290,6 +329,10 @@ std::string MappingText() {
   for (unsigned player = 0; player < kPlayers; ++player) {
     if (g_motion[player].on) {
       std::snprintf(line, sizeof(line), "p%u.motion = on\n", player + 1);
+      text += line;
+    }
+    if (const int strength = g_motors[player].strength; strength != kVibrationDefault) {
+      std::snprintf(line, sizeof(line), "p%u.vibration = %s\n", player + 1, kVibration[strength].key);
       text += line;
     }
     for (int s = 0; s < KARTPAD_INPUT_STYLE_COUNT; ++s) {
@@ -323,23 +366,11 @@ void SaveMapping(const std::string& text) {
   }
   std::fputs("# KartPad controller mapping (port menu > Controls): what differs from the defaults.\n"
              "# p<player>.<style>.<input> = <Classic Controller button>; p<player>.<style>.steer = right;\n"
-             "# p<player>.motion = on (motion controls: the controller as a sideways Wii Remote, tilt to steer)\n",
+             "# p<player>.motion = on (motion controls: the controller as a sideways Wii Remote, tilt to steer)\n"
+             "# p<player>.vibration = off, weak or strong (normal without this line)\n",
              f);
   std::fputs(text.c_str(), f);
   std::fclose(f);
-}
-
-// Everything below runs with g_lock held.
-void EnsureReady() {
-  if (!g_padsReady) {
-    InitializePads();
-    LoadMapping();
-    g_padsReady = true;
-  }
-  if (!g_configuredForGame) {
-    ConfigureHid();
-    g_configuredForGame = true;
-  }
 }
 
 // The style of a pad's controller (-1: none) and, for one Joy-Con, whether it is the left one.
@@ -350,6 +381,79 @@ int StyleOf(u32 set, bool* leftJoyCon) {
   if (set & HidNpadStyleTag_NpadJoyDual) return KARTPAD_INPUT_JOYCON_PAIR;
   if (set & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) return KARTPAD_INPUT_JOYCON_SIDEWAYS;
   return -1;
+}
+
+void SendVibration(const Motor& motor, float amplitude) {
+  // The two resonances of the actuators.
+  const HidVibrationValue value = {amplitude, 160.0f, amplitude * 0.6f, 320.0f};
+  const HidVibrationValue values[2] = {value, value};
+  if (motor.actuators > 0) hidSendVibrationValues(motor.handle, values, motor.actuators);
+}
+
+// The actuators of the controller player N holds now; the one they held before is stilled.
+void FindActuators(unsigned player, Motor& motor) {
+  const u32 styles = g_styles[player];
+  if (styles == motor.styles) return;
+  SendVibration(motor, 0.0f);
+  motor.styles = styles;
+  motor.actuators = 0;
+  bool left = false;
+  const int style = StyleOf(styles, &left);
+  if (style < 0) return;
+  const auto& device = kDevices[DeviceOf(style, left)];
+  const Result rc = hidInitializeVibrationDevices(motor.handle, device.actuators,
+                                                  style == KARTPAD_INPUT_HANDHELD ? HidNpadIdType_Handheld : NpadOf(player),
+                                                  static_cast<HidNpadStyleTag>(device.tag));
+  if (R_SUCCEEDED(rc)) motor.actuators = device.actuators;
+  std::fprintf(stderr, "[input] player %u: vibration on the %s, rc=0x%x\n", player + 1, device.name, rc);
+}
+
+// The game asks for a weak rumble by switching the motor on for one frame in every few; the motor's
+// inertia evens that out. The console's actuators have none, so every kStepNs this gives each motor
+// a speed (time constants 25 ms up, 60 ms down) and sends it as an amplitude. False: all stand still.
+constexpr u64 kStepNs = 8'000'000;
+bool StepMotors() {
+  bool turning = false;
+  for (unsigned player = 0; player < kPlayers; ++player) {
+    Motor& motor = g_motors[player];
+    const int strength = motor.strength;
+    const bool on = strength != 0 && armGetSystemTick() < motor.onUntil;
+    if (!on && motor.speed == 0.0f) continue;
+    motor.speed += on ? (1.0f - motor.speed) * 0.27f : motor.speed * -0.125f;
+    if (!on && (motor.speed < 0.03f || strength == 0)) motor.speed = 0.0f;
+    FindActuators(player, motor);
+    SendVibration(motor, motor.speed * kVibration[strength].amplitude);
+    turning |= motor.speed != 0.0f;
+  }
+  return turning;
+}
+
+// Its own thread, on a worker core: each send is a call into the hid service, too slow for the
+// game's thread, and a motor has to run down while the game shows no frames.
+void MotorMain(void*) {
+  for (;;) {
+    leventWait(&g_motorWake, UINT64_MAX);
+    leventClear(&g_motorWake);
+    while (StepMotors()) svcSleepThread(kStepNs);
+  }
+}
+
+// Everything below runs with g_lock held.
+void EnsureReady() {
+  if (!g_padsReady) {
+    InitializePads();
+    LoadMapping();
+    leventInit(&g_motorWake, false, false);  // an autoclear one never wakes a sleeper: see gx_worker.cpp
+    if (R_FAILED(threadCreate(&g_motorThread, MotorMain, nullptr, nullptr, 0x8000, 0x2C, 0)) ||
+        R_FAILED(threadStart(&g_motorThread))) {
+      std::fprintf(stderr, "[input] no motor thread: no vibration\n");
+    }
+    g_padsReady = true;
+  }
+  if (!g_configuredForGame) {
+    ConfigureHid();
+    g_configuredForGame = true;
+  }
 }
 
 const char* ControllerName(u32 set) {
@@ -434,17 +538,17 @@ std::uint32_t RemoteDpad(float x, float y) {
 // untouched) without a reading.
 bool ReadRemoteAcc(unsigned player, int style, bool leftJoyCon, float acc[3]) {
   Motion& motion = g_motion[player];
-  const int sensor = style == KARTPAD_INPUT_JOYCON_SIDEWAYS && !leftJoyCon ? KARTPAD_INPUT_STYLE_COUNT : style;
+  const int sensor = DeviceOf(style, leftJoyCon);
   if (!motion.started[sensor]) {
     HidSixAxisSensorHandle handles[2] = {};
-    const s32 count = kSensors[sensor].handles;
+    const s32 count = kDevices[sensor].sensors;
     hidGetSixAxisSensorHandles(handles, count,
                                style == KARTPAD_INPUT_HANDHELD ? HidNpadIdType_Handheld : NpadOf(player),
-                               static_cast<HidNpadStyleTag>(kSensors[sensor].tag));
+                               static_cast<HidNpadStyleTag>(kDevices[sensor].tag));
     motion.handle[sensor] = handles[count - 1];  // a pair: its right Joy-Con
     const Result rc = hidStartSixAxisSensor(motion.handle[sensor]);
     std::fprintf(stderr, "[input] player %u: %s motion sensor started, rc=0x%x\n", player + 1,
-                 kSensors[sensor].name, rc);
+                 kDevices[sensor].name, rc);
     motion.started[sensor] = true;
   }
   HidSixAxisSensorState state{};
@@ -474,7 +578,7 @@ bool ReadRemoteAcc(unsigned player, int style, bool leftJoyCon, float acc[3]) {
     motion.logged = true;
     motion.logBlock = state.sampling_number / 2000;
     std::fprintf(stderr, "[input] player %u: motion controls: %s %+.2f %+.2f %+.2f g -> Wii Remote %+.2f %+.2f %+.2f "
-                 "(held level: 0 -1 0)\n", player + 1, kSensors[sensor].name, h.x, h.y, h.z, x, y, z);
+                 "(held level: 0 -1 0)\n", player + 1, kDevices[sensor].name, h.x, h.y, h.z, x, y, z);
   }
   return true;
 }
@@ -727,6 +831,39 @@ void KartPadInputSetMotion(unsigned int player, int on) {
     text = MappingText();
   }
   SaveMapping(text);
+}
+
+int KartPadInputGetVibration(unsigned int player) {
+  if (player >= kPlayers) return 0;
+  Lock lock;
+  EnsureReady();
+  return g_motors[player].strength;
+}
+
+void KartPadInputSetVibration(unsigned int player, int strength) {
+  if (player >= kPlayers || strength < 0 || strength >= kVibrationCount) return;
+  std::string text;
+  {
+    Lock lock;
+    EnsureReady();
+    g_motors[player].strength = strength;
+    g_motors[player].onUntil = armGetSystemTick() + armGetSystemTickFreq() / 4;
+    text = MappingText();
+  }
+  leventSignal(&g_motorWake);
+  SaveMapping(text);
+}
+
+// The game repeats "on" every frame, so half a second without it means the game stands still.
+void KartPadSetMotor(unsigned int player, bool on) {
+  if (player >= kPlayers) return;
+  const u64 now = armGetSystemTick();
+  const u64 before = g_motors[player].onUntil.exchange(on ? now + armGetSystemTickFreq() / 2 : 0);
+  if (on && before <= now) leventSignal(&g_motorWake);
+}
+
+void KartPadStopMotors(void) {
+  for (const Motor& motor : g_motors) SendVibration(motor, 0.0f);
 }
 
 void KartPadInputResetMapping(unsigned int player, int style) {

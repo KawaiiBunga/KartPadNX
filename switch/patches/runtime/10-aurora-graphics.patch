@@ -4049,7 +4049,25 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
  namespace aurora::gfx {
  static Module Log("aurora::gfx");
  
-@@ -168,7 +170,12 @@
+@@ -120,6 +122,17 @@
+ static ByteBuffer g_uniforms;
+ static ByteBuffer g_indices;
+ static ByteBuffer g_storage;
++// keep_data, by KeptData: bytes allocated in the kept region, and how many of them reached the GPU buffer.
++struct KeptRegion {
++  ByteBuffer& buffer;
++  uint64_t used = 0;
++  uint64_t copied = 0;
++};
++static std::array<KeptRegion, 3> g_kept{KeptRegion{g_verts}, KeptRegion{g_indices}, KeptRegion{g_storage}};
++static bool g_keptRestart = false;
++static std::array<std::atomic<uint64_t>, 4> g_frameDataPeak{};
++static uint64_t g_drawsLeftOut = 0;
++uint32_t g_keptGeneration = 1;
+ static ByteBuffer g_textureUpload;
+ wgpu::Buffer g_vertexBuffer;
+ wgpu::Buffer g_uniformBuffer;
+@@ -168,7 +181,12 @@
    Range resolveUniformRange;
    std::array<u32, 3> resolveCopyFilterCoefficients{0, 64, 0};
    Vec4<float> clearColorValue{0.f, 0.f, 0.f, 0.f};
@@ -4063,7 +4081,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
    CommandList commands;
    bool clearColor = true;
    bool clearDepth = true;
-@@ -555,8 +562,13 @@
+@@ -555,8 +573,13 @@
    prevPass.resolveNeedsConversion = samplingPlan.needsConversion;
    prevPass.resolveNeedsShaderSampling = samplingPlan.needsShaderSampling;
    prevPass.resolveLinearSampling = samplingPlan.usesLinearSampling;
@@ -4078,7 +4096,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
    Vec4<float> uniformSourceRect = sourceRect;
    float srcW = static_cast<float>(prevPass.targetSize.width);
    float srcH = static_cast<float>(prevPass.targetSize.height);
-@@ -641,6 +653,9 @@
+@@ -641,6 +664,9 @@
          .depth = clearDepthValue,
          .useScissor = !clearFullTarget,
          .scissor = rect,
@@ -4088,7 +4106,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
      });
    }
    push_command(CommandType::SetViewport, Command::Data{.setViewport = g_cachedViewport});
-@@ -757,7 +772,9 @@
+@@ -757,7 +783,9 @@
        .targetSize = {width, height, 1},
        .msaaSamples = 1,
        .clearColorValue = {0.f, 0.f, 0.f, 0.f},
@@ -4099,7 +4117,33 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
        .clearColor = true,
        .clearDepth = true,
    };
-@@ -1095,6 +1112,7 @@
+@@ -1033,6 +1061,17 @@
+   if constexpr (UseTextureBuffer) {
+     mapBuffer(g_textureUpload, TextureUploadSize);
+   }
++  for (auto& kept : g_kept) {
++    kept.buffer.append_uninitialized(KeptRegionSize); // the per-frame data starts behind the region
++    if (g_keptRestart) {
++      // This frame's copies are encoded after every earlier frame's draws, so the region can be overwritten.
++      kept.used = kept.copied = 0;
++    }
++  }
++  if (g_keptRestart) {
++    g_keptRestart = false;
++    ++g_keptGeneration;
++  }
+ 
+   g_drawCallCount = 0;
+   g_mergedDrawCallCount = 0;
+@@ -1075,6 +1114,7 @@
+   g_uniforms.release();
+   g_indices.release();
+   g_storage.release();
++  g_keptRestart = true; // what this frame kept never reaches the GPU
+   if constexpr (UseTextureBuffer) {
+     g_textureUploads.clear();
+     g_textureUpload.release();
+@@ -1095,6 +1135,7 @@
    for (auto& array : gx::g_gxState.arrays) {
      array.cachedRange = {};
    }
@@ -4107,7 +4151,53 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
    webgpu::clear_present_source_override();
    end_pipeline_frame();
  }
-@@ -1154,6 +1172,7 @@
+@@ -1111,12 +1152,20 @@
+   }
+   g_uniforms.append_zeroes(gx::MaxUniformSize); // Pad the end of the buffer
+   uint64_t bufferOffset = 0;
+-  const auto writeBuffer = [&](ByteBuffer& buf, wgpu::Buffer& out, uint64_t size, std::string_view label) {
+-    const auto writeSize = buf.size(); // Only need to copy this many bytes
++  const auto writeBuffer = [&](ByteBuffer& buf, wgpu::Buffer& out, uint64_t size, std::string_view label,
++                               KeptRegion* kept = nullptr) {
++    const uint64_t begin = kept != nullptr ? KeptRegionSize : 0;
++    const uint64_t writeSize = buf.size() > begin ? buf.size() - begin : 0; // Only need to copy this many bytes
++    if (kept != nullptr && kept->used > kept->copied) {
++      cmd.CopyBufferToBuffer(g_stagingBuffers[currentStagingBuffer], bufferOffset + kept->copied, out, kept->copied,
++                             kept->used - kept->copied);
++      kept->copied = kept->used;
++    }
+     if (writeSize > 0) {
+-      cmd.CopyBufferToBuffer(g_stagingBuffers[currentStagingBuffer], bufferOffset, out, 0, AURORA_ALIGN(writeSize, 4));
+-      buf.release();
++      cmd.CopyBufferToBuffer(g_stagingBuffers[currentStagingBuffer], bufferOffset + begin, out, begin,
++                             AURORA_ALIGN(writeSize, 4));
+     }
++    buf.release();
+     bufferOffset += size;
+     return writeSize;
+   };
+@@ -1124,10 +1173,17 @@
+   s_mappingState.store(BufferMapState::Unmapped, std::memory_order_release);
+   g_stats.drawCallCount = g_drawCallCount;
+   g_stats.mergedDrawCallCount = g_mergedDrawCallCount;
+-  g_stats.lastVertSize = writeBuffer(g_verts, g_vertexBuffer, VertexBufferSize, "Vertex");
++  g_stats.lastVertSize = writeBuffer(g_verts, g_vertexBuffer, VertexBufferSize, "Vertex", &g_kept[0]);
+   g_stats.lastUniformSize = writeBuffer(g_uniforms, g_uniformBuffer, UniformBufferSize, "Uniform");
+-  g_stats.lastIndexSize = writeBuffer(g_indices, g_indexBuffer, IndexBufferSize, "Index");
+-  g_stats.lastStorageSize = writeBuffer(g_storage, g_storageBuffer, StorageBufferSize, "Storage");
++  g_stats.lastIndexSize = writeBuffer(g_indices, g_indexBuffer, IndexBufferSize, "Index", &g_kept[1]);
++  g_stats.lastStorageSize = writeBuffer(g_storage, g_storageBuffer, StorageBufferSize, "Storage", &g_kept[2]);
++  const std::array<uint64_t, 4> used{g_stats.lastVertSize, g_stats.lastIndexSize, g_stats.lastStorageSize,
++                                     g_stats.lastUniformSize};
++  for (size_t i = 0; i < used.size(); ++i) {
++    if (used[i] > g_frameDataPeak[i].load(std::memory_order_relaxed)) {
++      g_frameDataPeak[i].store(used[i], std::memory_order_relaxed);
++    }
++  }
+   if constexpr (UseTextureBuffer) {
+     g_stats.lastTextureUploadSize = g_textureUpload.size();
+     {
+@@ -1154,6 +1210,7 @@
    for (auto& array : gx::g_gxState.arrays) {
      array.cachedRange = {};
    }
@@ -4115,7 +4205,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
    end_pipeline_frame();
    if (advanceFrame) {
      ++g_frameIndex;
-@@ -1408,10 +1427,19 @@
+@@ -1408,10 +1465,19 @@
      switch (cmd.type) {
      case CommandType::SetViewport: {
        const auto& vp = cmd.data.setViewport;
@@ -4139,7 +4229,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
        pass.SetViewport(vp.left, vp.top, vp.width, vp.height, minDepth, maxDepth);
      } break;
      case CommandType::SetScissor: {
-@@ -1439,6 +1467,7 @@
+@@ -1439,6 +1505,7 @@
          gx::render(draw.gx, pass, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride);
        } break;
        case ShaderType::Clear:
@@ -4147,17 +4237,82 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
          clear::render(draw.clear, pass, renderPasses[idx].targetSize, encodeState.currentPipeline);
          break;
        }
-@@ -1482,7 +1511,8 @@
+@@ -1458,23 +1525,25 @@
+ #endif
+ }
+ 
++static bool get_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline, bool requireReady) {
++  if (!skip_unready_pipelines()) {
++    return wait_pipeline(ref, pipeline);
++  }
++  if (requireReady) {
++    // The pass resolves into a persistent texture (a one-shot bake such as MKW's minimap), so a
++    // skipped draw would never be re-issued. These run behind loads, not mid-race.
++    return wait_pipeline_for_persistent_pass(ref, pipeline);
++  }
++  return try_pipeline(ref, pipeline);
++}
++
+ bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass, PipelineRef& currentPipeline,
+                    bool requireReady) {
+   if (ref == currentPipeline) {
+     return true;
+   }
+   wgpu::RenderPipeline pipeline;
+-  bool pipelineReady;
+-  if (!skip_unready_pipelines()) {
+-    pipelineReady = wait_pipeline(ref, pipeline);
+-  } else if (requireReady) {
+-    // The pass resolves into a persistent texture (a one-shot bake such as MKW's minimap), so a
+-    // skipped draw would never be re-issued. These run behind loads, not mid-race.
+-    pipelineReady = wait_pipeline_for_persistent_pass(ref, pipeline);
+-  } else {
+-    pipelineReady = try_pipeline(ref, pipeline);
+-  }
+-  if (!pipelineReady) {
++  if (!get_pipeline(ref, pipeline, requireReady)) {
+     return false;
+   }
+   pass.SetPipeline(pipeline);
+@@ -1482,7 +1551,36 @@
    return true;
  }
  
 -static inline Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignment) {
++// A finished pipeline stays in the cache until shutdown, so its handle can be kept here and found
++// without the cache's lock. `ref` is written last and read twice: a slot being replaced never matches.
++struct PipelineHandle {
++  std::atomic<PipelineRef> ref{0};
++  std::atomic<WGPURenderPipeline> handle{nullptr};
++};
++static std::array<PipelineHandle, 2048> g_pipelineHandles;
++static std::mutex g_pipelineHandleMutex;
++
++WGPURenderPipeline pipeline_handle(PipelineRef ref, bool requireReady) {
++  auto& slot = g_pipelineHandles[ref % g_pipelineHandles.size()];
++  if (slot.ref.load(std::memory_order_acquire) == ref) {
++    const auto handle = slot.handle.load(std::memory_order_acquire);
++    if (handle != nullptr && slot.ref.load(std::memory_order_relaxed) == ref) {
++      return handle;
++    }
++  }
++  wgpu::RenderPipeline pipeline;
++  if (!get_pipeline(ref, pipeline, requireReady)) {
++    return nullptr;
++  }
++  std::scoped_lock lock{g_pipelineHandleMutex};
++  slot.ref.store(0, std::memory_order_relaxed);
++  slot.handle.store(pipeline.Get(), std::memory_order_release);
++  slot.ref.store(ref, std::memory_order_release);
++  return pipeline.Get();
++}
++
 +static inline Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignment,
 +                         bool zeroPadding = true) {
    size_t padding = 0;
    if (alignment != 0) {
      const size_t remainder = length % alignment;
-@@ -1496,8 +1526,10 @@
+@@ -1496,8 +1594,10 @@
      target.append_zeroes(alignment);
    } else {
      target.append(data, length);
@@ -4169,9 +4324,55 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
      }
    }
    return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length + padding)};
-@@ -1524,11 +1556,26 @@
+@@ -1522,13 +1622,72 @@
+   }
+   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length + padding)};
  }
++bool frame_data_fits(size_t verts, size_t indices, size_t storage) {
++  const auto room = [](const ByteBuffer& buffer) noexcept { return buffer.capacity() - buffer.size(); };
++  // Uniforms: this draw's, and what the end of the frame adds.
++  if (room(g_verts) >= verts && room(g_indices) >= indices &&
++      room(g_storage) >= storage + g_cachedLimits.minStorageBufferOffsetAlignment &&
++      room(g_uniforms) >= size_t{8} * gx::MaxUniformSize) LIKELY {
++    return true;
++  }
++  if (g_currentRenderPass == UINT32_MAX) {
++    return true; // between frames: the draw is dropped later, and these are no mapped buffers
++  }
++  if (g_drawsLeftOut++ < 8) {
++    Log.warn("frame data full, draw left out: {} + {} vertex, {} + {} index, {} + {} array, {} uniform bytes",
++             g_verts.size(), verts, g_indices.size(), indices, g_storage.size(), storage, g_uniforms.size());
++  }
++  return false;
++}
++void take_frame_data_peaks(uint64_t* out) {
++  for (auto& peak : g_frameDataPeak) {
++    *out++ = peak.exchange(0, std::memory_order_relaxed);
++  }
++  *out = g_drawsLeftOut;
++}
  Range push_verts(const uint8_t* data, size_t length) { return push(g_verts, data, length, 0); }
++bool keep_data(KeptData kind, const void* data, size_t length, Range& range) {
++  auto& kept = g_kept[static_cast<size_t>(kind)];
++  const size_t alignment = kind == KeptData::Storage ? g_cachedLimits.minStorageBufferOffsetAlignment : 4;
++  const size_t bytes = AURORA_ALIGN(length, alignment);
++  if (length == 0 || g_keptRestart || kept.buffer.size() < KeptRegionSize) {
++    return false;
++  }
++  if (bytes > KeptRegionSize - kept.used) {
++    static uint32_t s_restarts = 0;
++    if (s_restarts++ < 32) {
++      Log.info("kept GPU data: region {} full, starting over (generation {})", static_cast<int>(kind), g_keptGeneration);
++    }
++    g_keptRestart = true;
++    return false;
++  }
++  std::memcpy(kept.buffer.data() + kept.used, data, length);
++  range = {static_cast<uint32_t>(kept.used), static_cast<uint32_t>(length)};
++  kept.used += bytes;
++  return true;
++}
++uint32_t index_data_end() { return static_cast<uint32_t>(g_indices.size()); }
  Range push_indices(const uint8_t* data, size_t length) { return push(g_indices, data, length, 0); }
 +Range push_offset_indices(ArrayRef<uint16_t> indices, uint16_t base) {
 +  const auto range = map(g_indices, indices.size() * sizeof(uint16_t), 0);
@@ -4197,7 +4398,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
  }
  Range push_texture_data(const uint8_t* data, size_t length, u32 bytesPerRow, u32 rowsPerImage) {
    // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
-@@ -1542,6 +1589,14 @@
+@@ -1542,6 +1701,14 @@
    }
    return range;
  }
@@ -4212,7 +4413,7 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
  std::pair<ByteBuffer, Range> map_verts(size_t length) {
    const auto range = map(g_verts, length, 4);
    return {ByteBuffer{g_verts.data() + range.offset, range.size}, range};
-@@ -1564,10 +1619,12 @@
+@@ -1564,10 +1731,12 @@
    return {ByteBuffer{g_storage.data() + range.offset, range.size}, range};
  }
  
@@ -4228,7 +4429,31 @@ diff --git a/aurora-main/lib/gfx/common.cpp b/aurora-main/lib/gfx/common.cpp
 diff --git a/aurora-main/lib/gfx/common.hpp b/aurora-main/lib/gfx/common.hpp
 --- a/aurora-main/lib/gfx/common.hpp
 +++ b/aurora-main/lib/gfx/common.hpp
-@@ -234,6 +234,7 @@
+@@ -132,6 +132,7 @@
+   [[nodiscard]] uint8_t* data() noexcept { return m_data; }
+   [[nodiscard]] const uint8_t* data() const noexcept { return m_data; }
+   [[nodiscard]] size_t size() const noexcept { return m_length; }
++  [[nodiscard]] size_t capacity() const noexcept { return m_capacity; }
+   [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
+ 
+   void append(const void* data, size_t size) {
+@@ -225,15 +226,19 @@
+ 
+ namespace aurora::gfx {
+ inline constexpr bool UseTextureBuffer = false;
+-inline constexpr uint64_t UniformBufferSize = 25165824;  // 24mb
+-inline constexpr uint64_t VertexBufferSize = 3145728;    // 3mb
+-inline constexpr uint64_t IndexBufferSize = 2097152;     // 2mb
+-inline constexpr uint64_t StorageBufferSize = 8388608;   // 8mb
++// The most one frame can hold (frame_data_fits). Storage takes the vertex arrays: a race's first frame uploads those of
++// the whole course, over 8 MiB on Retro Rewind's trBL.
++inline constexpr uint64_t UniformBufferSize = 25165824;                  // 24mb (trBL: 4 MiB per view)
++inline constexpr uint64_t KeptRegionSize = 4194304;                      // 4mb, see keep_data
++inline constexpr uint64_t VertexBufferSize = KeptRegionSize + 4194304;   // + 4mb
++inline constexpr uint64_t IndexBufferSize = KeptRegionSize + 4194304;    // + 4mb
++inline constexpr uint64_t StorageBufferSize = KeptRegionSize + 25165824; // + 24mb
+ inline constexpr uint64_t TextureUploadSize = 25165824;  // 24mb
+ 
  extern AuroraStats g_stats;
  extern uint32_t g_drawCallCount;
  extern uint32_t g_mergedDrawCallCount;
@@ -4236,7 +4461,32 @@ diff --git a/aurora-main/lib/gfx/common.hpp b/aurora-main/lib/gfx/common.hpp
  extern wgpu::Buffer g_vertexBuffer;
  extern wgpu::Buffer g_uniformBuffer;
  extern wgpu::Buffer g_indexBuffer;
-@@ -370,6 +371,11 @@
+@@ -343,11 +348,24 @@
+ } // namespace tex_palette_conv
+ void queue_palette_conv(tex_palette_conv::ConvRequest req);
+ 
++// Whether this frame's buffers take one more draw with this many bytes. The caller leaves out a draw that does not fit:
++// pushing it would end the program.
++bool frame_data_fits(size_t verts, size_t indices, size_t storage = 0);
++// Largest vertex, index, array and uniform bytes of a frame since the last call, and the draws left out so far.
++void take_frame_data_peaks(uint64_t* out);
+ Range push_verts(const uint8_t* data, size_t length);
+ template <typename T>
+ static Range push_verts(ArrayRef<T> data) {
+   return push_verts(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T));
+ }
++// Data that stays on the GPU across frames, in the first KeptRegionSize bytes of the vertex, index and
++// storage buffers; the per-frame data follows. (In front because Eden shows a shader at most the first
++// 8 MiB of a storage buffer.) keep_data copies `length` bytes there once; the range is good while g_keptGeneration does not
++// change (a full region starts over at the next frame). False: no room, use the per-frame push instead.
++enum class KeptData : uint8_t { Verts, Indices, Storage };
++extern uint32_t g_keptGeneration;
++bool keep_data(KeptData kind, const void* data, size_t length, Range& range);
++uint32_t index_data_end(); // where the next pushed index range starts
+ Range push_indices(const uint8_t* data, size_t length);
+ template <typename T>
+ static Range push_indices(ArrayRef<T> data) {
+@@ -370,6 +388,11 @@
  Range push_texture_data(const uint8_t* data, size_t length, uint32_t bytesPerRow, uint32_t rowsPerImage);
  std::pair<ByteBuffer, Range> map_verts(size_t length);
  std::pair<ByteBuffer, Range> map_indices(size_t length);
@@ -4248,6 +4498,15 @@ diff --git a/aurora-main/lib/gfx/common.hpp b/aurora-main/lib/gfx/common.hpp
  std::pair<ByteBuffer, Range> map_uniform(size_t length);
  std::pair<ByteBuffer, Range> copy_uniform(Range source);
  std::pair<ByteBuffer, Range> map_storage(size_t length);
+@@ -387,6 +410,8 @@
+ // skipped each other's SetPipeline. `requireReady` refuses the skip-unready shortcut for bakes.
+ bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass, PipelineRef& currentPipeline,
+                    bool requireReady = false);
++// The pipeline bind_pipeline would bind, or null where it would return false. Valid until shutdown.
++WGPURenderPipeline pipeline_handle(PipelineRef ref, bool requireReady);
+ 
+ BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor);
+ wgpu::BindGroup& find_bind_group(BindGroupRef id);
 diff --git a/aurora-main/lib/gfx/depth_peek.cpp b/aurora-main/lib/gfx/depth_peek.cpp
 --- a/aurora-main/lib/gfx/depth_peek.cpp
 +++ b/aurora-main/lib/gfx/depth_peek.cpp

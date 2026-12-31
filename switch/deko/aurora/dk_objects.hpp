@@ -1,21 +1,16 @@
 #pragma once
-// The deko3d side of Aurora's WebGPU objects. The NRO
-// keeps Dawn's Null device as Aurora's object model (textures, views, samplers, bind groups are
-// still created, validated and reference-counted by Dawn, with no GPU work), and every texture, view,
-// sampler and bind group Aurora creates gets a shadow here, through the linker's --wrap of the
-// WebGPU C functions that create them and count their references (switch/deko/wrap-symbols.txt):
+// The deko3d side of Aurora's WebGPU textures, views and samplers. Dawn has no part in them: the
+// linker's --wrap (switch/deko/wrap-symbols.txt) sends the WebGPU C functions that create them and
+// count their references here, and their handles are pointers to these structs:
 //   texture      -> a DkImage in the image heap (format, size, levels, usage from the descriptor)
 //   texture view -> a DkImageView of it (levels, format, swizzle) and, once sampled, an image
-//                   descriptor slot
+//                   descriptor slot. Equal views of a texture are one object, as in Dawn: Aurora's bind
+//                   group cache is keyed by view handles, and every view costs a descriptor slot.
 //   sampler      -> a DkSampler (its descriptor slot comes from descriptors.cpp's cache by key)
-//   bind group   -> its entries' shadows (keeping them alive)
-// The shadows mirror Dawn's lifetimes: one count per WebGPU reference, plus the references Dawn's
-// objects hold on each other (a view on its texture, a bind group on its views and samplers), so a
-// shadow lives exactly as long as the object Aurora can still reach. The last release frees the
-// image memory and the descriptor slot once the GPU is past the frames that used them.
+// A view holds a reference on its texture. The last release frees the image memory and the descriptor
+// slot once the GPU is past the frames that used them.
 //
-// Thread-safety: creation and release from any thread (Aurora creates textures on its FIFO thread);
-// lookups from the render worker. Descriptor slots are the render worker's.
+// Thread-safety: creation, references and release from any thread; descriptor slots are the render worker's.
 #include <deko3d.h>
 #include <webgpu/webgpu.h>
 
@@ -28,9 +23,9 @@
 
 namespace aurora::gfx::dk {
 
+struct View;
 struct Tex {
     std::atomic<int32_t> refs{1};
-    WGPUTexture handle = nullptr;
     WGPUTextureFormat wformat = WGPUTextureFormat_Undefined;
     DkImageFormat format = DkImageFormat_None;
     uint32_t width = 0, height = 0, layers = 1, mips = 1, samples = 1;
@@ -42,11 +37,11 @@ struct Tex {
     DkImage image{};
     swdk::ImageAlloc mem;
     std::string label;
+    std::vector<View*> views;  // its live views, not owned (dk_objects.cpp g_viewMutex)
 };
 
 struct View {
     std::atomic<int32_t> refs{1};
-    WGPUTextureView handle = nullptr;
     Tex* tex = nullptr;
     uint32_t baseMip = 0, mipCount = 1;
     DkImageView view{};  // pImage set to &tex->image
@@ -55,27 +50,14 @@ struct View {
 
 struct Samp {
     std::atomic<int32_t> refs{1};
-    WGPUSampler handle = nullptr;
     DkSampler sampler{};
     uint64_t key = 0;
+    uint32_t slot = 0;  // the descriptor it had last (render worker)
 };
 
-struct BindGroup {
-    std::atomic<int32_t> refs{1};
-    WGPUBindGroup handle = nullptr;
-    struct Entry {
-        uint32_t binding = 0;
-        View* view = nullptr;
-        Samp* sampler = nullptr;
-    };
-    std::vector<Entry> entries;
-};
-
-// Lookups (render worker). Null when the object has no shadow (created before the device existed,
-// or not a WebGPU object of this process).
-Tex* find_texture(WGPUTexture t);
-View* find_view(WGPUTextureView v);
-Samp* find_sampler(WGPUSampler s);
+inline Tex* find_texture(WGPUTexture t) { return reinterpret_cast<Tex*>(t); }
+inline View* find_view(WGPUTextureView v) { return reinterpret_cast<View*>(v); }
+inline Samp* find_sampler(WGPUSampler s) { return reinterpret_cast<Samp*>(s); }
 
 // Render worker: the view's image descriptor slot, written on first use (kEmptyImage if none is
 // free or the view is invalid)
@@ -88,12 +70,6 @@ void objects_frame_start();
 
 // a DkImageView of one level of a texture (transfers, render targets)
 DkImageView level_view(Tex* t, uint32_t level);
-
-struct ObjectStats {
-    uint64_t textures = 0, views = 0, samplers = 0, bindGroups = 0;  // alive
-    uint64_t texturesCreated = 0, imageBytes = 0, unknownFormats = 0;
-};
-ObjectStats object_stats();
 
 // The deko3d format of a WebGPU texture format (DkImageFormat_None when unsupported), with its block
 // geometry (compressed formats: 4x4 blocks)

@@ -30,7 +30,6 @@ class CommandArena {
     explicit Page(size_t n) : data(new std::byte[n]), capacity(n) {}
   };
   std::vector<Page> pages;
-  size_t count = 0;
 
 public:
   CommandArena() = default;
@@ -40,11 +39,13 @@ public:
     for (auto& page : pages)
       for (size_t off = 0; off < page.used;) {
         auto* entry = reinterpret_cast<Entry*>(page.data.get() + off);
-        entry->destroy(entry + 1);
+        if (entry->destroy)
+          entry->destroy(entry + 1);
         off += entry->bytes;
       }
   }
-  template <class F> void emplace_back(F&& callable) {
+  // The stored command; it stays at this address.
+  template <class F> std::decay_t<F>& emplace_back(F&& callable) {
     using T = std::decay_t<F>;
     static_assert(alignof(T) <= kAlignment, "over-aligned command capture");
     static_assert(std::is_nothrow_destructible_v<T>);
@@ -55,12 +56,13 @@ public:
     auto* entry = reinterpret_cast<Entry*>(page.data.get() + page.used);
     // Commit only after construction succeeds. A throwing capture leaves the
     // earlier commands intact and contributes no destructor or invocation.
-    new (entry + 1) T(std::forward<F>(callable));
-    new (entry) Entry{
-        [](void* p) { (*static_cast<T*>(p))(); },
-        [](void* p) noexcept { static_cast<T*>(p)->~T(); }, bytes};
+    T* stored = new (entry + 1) T(std::forward<F>(callable));
+    void (*destroy)(void*) noexcept = nullptr;
+    if constexpr (!std::is_trivially_destructible_v<T>)
+      destroy = [](void* p) noexcept { static_cast<T*>(p)->~T(); };
+    new (entry) Entry{[](void* p) { (*static_cast<T*>(p))(); }, destroy, bytes};
     page.used += bytes;
-    ++count;
+    return *stored;
   }
   void run() {
     for (auto& page : pages)
@@ -70,7 +72,6 @@ public:
         off += entry->bytes;
       }
   }
-  size_t size() const { return count; }
 };
 
 } // namespace kd

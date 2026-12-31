@@ -24,9 +24,12 @@
 //     and abseil both bottom out in pthread_create, so the wrap covers them.
 
 #include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <malloc.h>
 #include <errno.h>
+#include <switch/kernel/svc.h>
 #include <stddef.h>
 
 
@@ -130,6 +133,40 @@ __attribute__((noreturn)) void __wrap_exit(int code) {
   if (kartpad_request_return_to_launcher) kartpad_request_return_to_launcher();
   else if (kartpad_log_flush_sync) kartpad_log_flush_sync();
   _exit(code);
+}
+
+// newlib's abort() is a bare _exit(1) on the Switch: the game closed without a word, and the log's last 250 ms (the
+// reason, if there was one) were lost. This logs where it came from (offsets in the ELF) and takes the normal exit.
+__attribute__((noreturn)) void __wrap_abort(void) {
+  extern char _start[], __got_start__[] __attribute__((visibility("hidden")));
+  const uintptr_t image = (uintptr_t)_start, *sp = __builtin_frame_address(0);
+  fprintf(stderr, "[runtime] abort() from +0x%lx; on the stack:", (unsigned long)((uintptr_t)__builtin_return_address(0) - 4 - image));
+  MemoryInfo stack = {0};
+  u32 page;
+  svcQueryMemory(&stack, &page, (u64)sp);
+  // No frame pointers in the translated code: every word that follows a call instruction counts as a return address.
+  for (int i = 0, n = 0; i < 256 && (u64)(sp + i) < stack.addr + stack.size && n < 16; ++i) {
+    const uintptr_t call = sp[i] - 4 - image;
+    if (call % 4 != 0 || call >= (uintptr_t)(__got_start__ - _start)) continue;
+    const uint32_t insn = *(const uint32_t*)(image + call);
+    if (insn >> 26 != 0x25 && (insn & 0xFFFFFC1Fu) != 0xD63F0000u) continue;  // bl, blr
+    fprintf(stderr, " +0x%lx", (unsigned long)call);
+    ++n;
+  }
+  fputc('\n', stderr);
+  __wrap_exit(1);
+}
+
+// LLVM 19 gives the part that -fsplit-machine-functions moves out of a translated function no unwind state: to the
+// unwinder it is its own caller, forever. "No entry" ends that search, and std::terminate writes the crash report.
+// shortcut: one counter for all threads, make it thread-local if two ever throw through such a part at once.
+const void* __real__Unwind_Find_FDE(void* pc, void* bases);
+const void* __wrap__Unwind_Find_FDE(void* pc, void* bases) {
+  static void* last;
+  static unsigned repeats;
+  repeats = pc == last ? repeats + 1 : 0;
+  last = pc;
+  return repeats < 10000 ? __real__Unwind_Find_FDE(pc, bases) : NULL;  // far beyond any recursion a guest stack holds
 }
 
 int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr,

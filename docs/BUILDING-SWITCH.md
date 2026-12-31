@@ -70,7 +70,7 @@ docker run --rm -v $kartpadMount -w /project -e DEVKITPRO=/opt/devkitpro kartpad
 
 1. `patch`: applies the runtime, full-app, input, performance and FP-compare patches idempotently to the staged runtime, plus the batched DVD directory index;
 2. `configure`: configures `switch/CMakeLists.txt` with `KARTPAD_ENABLE_FULL_APP=ON`;
-3. `transform`: applies the translation passes in place. The preserved-register boundary passes always run. The CPU passes (FP compare reuse, flush elision) run for `retro-rewind` and are off for `base` by default, because the hardware-tested base NRO was built without them; `KARTPAD_CPU_REWRITES=1` or `0` overrides;
+3. `transform`: applies the translation passes in place. The preserved-register boundary passes always run. `KARTPAD_CPU_REWRITES=0` leaves out the CPU passes (FP compare reuse, flush elision);
 4. `build`: compiles the runtime and translated graph and links the deko3d/libnx stack;
 5. emits `build/switch-fullapp/kartpad.nro` plus the matching `kartpad_full.elf` and `.map`.
 
@@ -121,7 +121,7 @@ the build directory's cache.
 |---|---|---|
 | `KARTPAD_OUTLINE_SCALAR_FP` | `ON` | keeps the finite scalar-FP fast paths inline and shares the exceptional fallbacks (`switch/src/scalar_fp_cold.cpp`); log tag `cpu=cold-fp` |
 | `KARTPAD_THINLTO_SHARDS` | `OFF` | experimental ThinLTO across translated shards (`KARTPAD_THINLTO_JOBS`, default 1); log tag `cold-fp+thin-shards` |
-| `KARTPAD_CPU_REWRITES` | on for `retro-rewind`, off for `base` | the `transform` stage's FP-compare reuse and flush elision |
+| `KARTPAD_CPU_REWRITES` | on | the `transform` stage's FP-compare reuse and flush elision |
 | `KARTPAD_PGO` | on when `private/pgo/current[-retro-rewind]` names a profile | sample PGO and hot-function order |
 
 Use a separate `KARTPAD_BUILD_DIR` to compare variants. Archive the exact ELF and verify the

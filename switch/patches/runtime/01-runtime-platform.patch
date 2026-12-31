@@ -5272,7 +5272,7 @@ diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
 diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 --- a/runtime/src/perf_diag.cpp
 +++ b/runtime/src/perf_diag.cpp
-@@ -13,11 +13,42 @@
+@@ -13,11 +13,39 @@
  #include <vector>
  
  #include "recomp_mod_loader.h"  // RecompMod::g_publishedGuestPc (perf PC sampler)
@@ -5309,13 +5309,10 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +// hle/vi.cpp
 +extern std::atomic<uint32_t> g_viWaitCalls;
 +extern std::atomic<uint32_t> g_viWaitsSkippedLate;
-+// hle/gx/gx_dl.cpp
-+extern std::atomic<uint32_t> g_audioPumpCalls;
-+extern std::atomic<uint32_t> g_audioPumpIrqOff;
  
  // Part 0 diagnostics collector. See perf_diag.h / docs/AUDIO-PERF-PLAN.md.
  //
-@@ -53,11 +84,21 @@
+@@ -53,11 +81,21 @@
      int      audioQueuedMaxBytes = 0;
      uint64_t audioDrops = 0;
      uint64_t audioUnderruns = 0;
@@ -5337,7 +5334,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  
      void reset() { *this = Interval{}; }
  };
-@@ -152,7 +193,7 @@
+@@ -152,7 +190,7 @@
          "endFrame(ms) mean=%.2f max=%.2f | workerWait ms/s=%.2f max=%.2f viIntervalUs=%llu | "
          "coreMask=0x%x | audioTick ms/s=%.2f mean=%.2f max=%.2f | "
          "audio open=%s rate=%u ch=%u fmt=%d | queue(bytes) mean=%.0f min=%d max=%d limit=%u "
@@ -5346,7 +5343,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          totalFrames, (unsigned long long)iv.framesReal, (unsigned long long)iv.framesBlack,
          meanPeriodMs, minPeriodMs, maxPeriodMs, meanEndFrameMs, maxEndFrameMs, workerWaitMsPerSec,
          maxWorkerWaitMs, (unsigned long long)st.viRetraceUs, st.guestCoreMask, audioTickMsPerSec,
-@@ -160,8 +201,10 @@
+@@ -160,8 +198,10 @@
          st.audioOpenSeen ? (st.audioOpenOk ? "ok" : "FAIL") : "n/a", st.audioRate,
          st.audioChannels, st.audioFormat, meanQueued, iv.audioQueuedMinBytes,
          iv.audioQueuedMaxBytes, st.audioQueueLimit, (unsigned long long)iv.audioUnderruns,
@@ -5359,7 +5356,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
      return std::string(buf);
  }
  
-@@ -259,6 +302,296 @@
+@@ -259,6 +299,284 @@
  
  extern "C" void MkwReportNativeScene() __attribute__((weak));
  
@@ -5439,29 +5436,17 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +        line += part;
 +        lastViCalls = calls;
 +        lastViSkips = skips;
-+        static uint32_t lastPump = 0, lastPumpOff = 0;
-+        const uint32_t pump = g_audioPumpCalls.load(std::memory_order_relaxed);
-+        const uint32_t pumpOff = g_audioPumpIrqOff.load(std::memory_order_relaxed);
-+        std::snprintf(part, sizeof(part), " | apump calls=%u irqoff=%u", pump - lastPump, pumpOff - lastPumpOff);
-+        line += part;
-+        lastPump = pump;
-+        lastPumpOff = pumpOff;
 +    }
-+    static uint64_t lastDl[10] = {};
++    static uint64_t lastDl[7] = {};
 +    if (kartpad_dl_counters) {
-+        uint64_t dl[10] = {};
++        // Display lists without draws and with, how many of them were parsed packet by packet, plans made, lists digested.
++        uint64_t dl[7] = {};
 +        kartpad_dl_counters(dl);
-+        constexpr double kTicksPerMs = 19200.0;
-+        std::snprintf(part, sizeof(part),
-+                      " | dl reg=%llu uniq=%llu %.1fms (aurora %.1f) %lluKB draw=%llu uniq=%llu %.1fms (aurora %.1f) %lluKB",
-+                      static_cast<unsigned long long>(dl[0] - lastDl[0]),
-+                      static_cast<unsigned long long>(dl[8] - lastDl[8]), (dl[1] - lastDl[1]) / kTicksPerMs,
-+                      (dl[6] - lastDl[6]) / kTicksPerMs, static_cast<unsigned long long>((dl[2] - lastDl[2]) / 1024),
-+                      static_cast<unsigned long long>(dl[3] - lastDl[3]),
-+                      static_cast<unsigned long long>(dl[9] - lastDl[9]), (dl[4] - lastDl[4]) / kTicksPerMs,
-+                      (dl[7] - lastDl[7]) / kTicksPerMs, static_cast<unsigned long long>((dl[5] - lastDl[5]) / 1024));
++        const auto d = [&](int i) { return static_cast<unsigned long long>(dl[i] - lastDl[i]); };
++        std::snprintf(part, sizeof(part), " | dl reg=%llu %lluKB draw=%llu %lluKB parsed=%llu plans=%llu digests=%llu",
++                      d(0), d(1) / 1024, d(2), d(3) / 1024, d(4), d(5), d(6));
 +        line += part;
-+        std::copy(dl, dl + 10, lastDl);
++        std::copy(dl, dl + 7, lastDl);
 +    }
 +    // aurora_switch_gx_worker_counters fills 10 slots (gx_worker.cpp); the array is oversized so an
 +    // older/newer Aurora can never write past it.
@@ -5491,36 +5476,36 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 +    // reason (draw-done, display-list record, FIFO objects, vertex/texture getters, other) and their
 +    // total, ring-full and frames-ahead waits, the thread's busy time, wakes, rescued (must stay 0),
 +    // late signals and closures that threw (must stay 0).
-+    static uint64_t lastGxh[24] = {};
++    static uint64_t lastGxh[17] = {};
 +    if (kartpad_gx_hle_counters) {
-+        uint64_t h[24] = {};
++        uint64_t h[17] = {};
 +        kartpad_gx_hle_counters(h);
 +        if (h[6] != 0) {
 +            auto d = [&](int i) { return static_cast<unsigned long long>(h[i] - lastGxh[i]); };
 +            std::snprintf(part, sizeof(part),
 +                          " | gxh rec=%llu MB=%.1f sync dd/dl/fifo/vtx/tex/other=%llu/%llu/%llu/%llu/%llu/%llu"
 +                          " wait ms/s=%.1f full ms/s=%.1f frame ms/s=%.1f busy ms/s=%.1f wakes=%llu rescued=%llu"
-+                          " late=%llu threw=%llu vtxtrack dl=%llu/%llu cached=%llu raw=%llu lost=%llu/%llu efstrip=%llu",
++                          " late=%llu threw=%llu",
 +                          d(0), (h[1] - lastGxh[1]) / 1048576.0, d(11), d(12), d(13), d(14), d(15), d(16),
 +                          (h[2] - lastGxh[2]) / 1e6, (h[3] - lastGxh[3]) / 1e6, (h[4] - lastGxh[4]) / 1e6,
-+                          (h[5] - lastGxh[5]) / 1e6, d(7), d(8), d(9), d(10), d(17), d(18), d(22), d(19),
-+                          d(20), d(21), d(23));
++                          (h[5] - lastGxh[5]) / 1e6, d(7), d(8), d(9), d(10));
 +            line += part;
 +        }
-+        std::copy(h, h + 24, lastGxh);
++        std::copy(h, h + 17, lastGxh);
 +    }
 +    // Aurora's GX worker uploads (command_processor.cpp): unmerged/merged draws, GXInvalidateVtxCache,
 +    // indexed-array uploads (count, KB) and array cache hits (count, KB not uploaded; perf.cfg gx_array_cache);
 +    // run = merged draws appended by merge_draw_run (perf.cfg gx_merge_run).
 +    static uint64_t lastGxu[17] = {};
 +    if (aurora_switch_gx_upload_counters) {
-+        uint64_t u[17] = {};
++        uint64_t u[22] = {};
 +        aurora_switch_gx_upload_counters(u);
 +        auto d = [&](int i) { return static_cast<unsigned long long>(u[i] - lastGxu[i]); };
 +        std::snprintf(part, sizeof(part), " | gxu draws=%llu merged=%llu run=%llu inval=%llu arr=%llu KB=%llu hit=%llu KB=%llu unifKB=%llu pt=%llu lit=%llu"
-+                      " dig=%llu KB=%llu same=%llu bg=%llu rc=%llu/%llu",
++                      " dig=%llu KB=%llu same=%llu bg=%llu rc=%llu/%llu max KB v/i/a/u=%llu/%llu/%llu/%llu out=%llu",
 +                      d(0), d(1), d(7), d(2), d(3), d(4) / 1024, d(5), d(6) / 1024, d(8) / 1024, d(9) / 1024,
-+                      d(10) / 1024, d(11), d(12) / 1024, d(13), d(14), d(15), d(16));
++                      d(10) / 1024, d(11), d(12) / 1024, d(13), d(14), d(15), d(16), u[17] / 1024ull, u[18] / 1024ull,
++                      u[19] / 1024ull, u[20] / 1024ull, u[21] + 0ull);
 +        line += part;
 +        std::copy(u, u + 17, lastGxu);
 +        if (kartpad_deko_bind_group_creates) {
@@ -5656,7 +5641,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  void ReporterLoop() {
      State& st = S();
      int reportCounter = 0;
-@@ -275,6 +608,7 @@
+@@ -275,6 +593,7 @@
              oneShot = FormatReport(snapshot, st);
          }
          WriteLine(oneShot);
@@ -5664,7 +5649,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          std::string pcLine = DrainPcReport(st);
          if (!pcLine.empty()) {
              WriteLine(pcLine);
-@@ -343,7 +677,17 @@
+@@ -343,7 +662,17 @@
      detail::State& st = detail::S();
      const auto now = detail::Clock::now();
      std::lock_guard<std::mutex> lock(st.mutex);
@@ -5682,7 +5667,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
          ++st.iv.framesReal;
      } else {
          ++st.iv.framesBlack;
-@@ -355,6 +699,10 @@
+@@ -355,6 +684,10 @@
          st.iv.periodSumUs += us;
          if (us < st.iv.periodMinUs) st.iv.periodMinUs = us;
          if (us > st.iv.periodMaxUs) st.iv.periodMaxUs = us;
@@ -5693,7 +5678,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
      }
      st.haveLastPresent = true;
      st.lastPresent = now;
-@@ -419,6 +767,17 @@
+@@ -419,6 +752,17 @@
      ++st.iv.audioUnderruns;
  }
  
@@ -5711,7 +5696,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
  void NoteAxBlocksPushed(int count) {
      if (count <= 0) return;
      detail::State& st = detail::S();
-@@ -432,6 +791,12 @@
+@@ -432,6 +776,12 @@
      ++st.iv.axTickCaps;
  }
  
@@ -5727,7 +5712,7 @@ diff --git a/runtime/src/perf_diag.cpp b/runtime/src/perf_diag.cpp
 diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 --- a/runtime/src/settings_overlay.cpp
 +++ b/runtime/src/settings_overlay.cpp
-@@ -1,990 +1,1972 @@
+@@ -1,990 +1,1976 @@
 -#include "settings_overlay.h"
 -#include "wup028_adapter.h"
 -#include "audio_backend.h"
@@ -8102,6 +8087,10 @@ diff --git a/runtime/src/settings_overlay.cpp b/runtime/src/settings_overlay.cpp
 +                    "Steer by turning the controller like a Wii Wheel, shake it for tricks. A accelerates. "
 +                    "Applies now.",
 +                    [player, motion](int) { KartPadInputSetMotion(player, motion ? 0 : 1); }});
++    constexpr std::array<const char*, 4> kVibration = {"Off", "Weak", "Normal", "Strong"};
++    const int vibration = KartPadInputGetVibration(player);
++    rows.push_back({"Vibration", kVibration[vibration], "How strongly this player's controller vibrates. Applies now.",
++                    [player, vibration](int d) { KartPadInputSetVibration(player, Cycle(vibration, d, 4)); }});
 +    const int steer = KartPadInputGetSteeringStick(player, style);
 +    if (!motion && steer >= 0) {
 +        rows.push_back({"Steer with", steer == 0 ? "Left stick" : "Right stick", "Which stick steers. Applies now.",

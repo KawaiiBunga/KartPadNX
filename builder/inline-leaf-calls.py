@@ -10,10 +10,9 @@ of its first function. Same name, same body and source lines: clang's profile-gu
 inlines it at the hot call sites, the copy carries the callee's own sample profile, and the
 original shard's definition stays the one the linker keeps (registration, indirect calls).
 
-A candidate has at most --max-lines lines (--hot-max-lines if it is one of the --hot-functions
-first translated functions of --hot-order, the build's section order file: the profile's hottest
-by samples per byte, i.e. the most frequently called for their size, where the call costs most),
-makes no call except static translated calls (whose
+A candidate has at most --max-lines lines (--hot-max-lines if --hot-order, the build's section order
+file, names it in its `/* hottest: ... */` line: the most frequently called ones; without that line,
+its --hot-functions first translated functions), makes no call except static translated calls (whose
 targets get a declaration ahead of the copy) and no ctx->lr dispatch, has no static or
 thread_local state or call boundary from another pass (their headers are only in that shard), does
 not call itself, and neither is nor calls a native-kernel --wrap target
@@ -75,9 +74,13 @@ def functions(text):
 
 
 def hot_functions(order, count):
-    """The first `count` translated functions of a builder/section-order.py order file."""
+    """The functions an order file's "hottest" line names, else its first `count` translated ones."""
+    text = order.read_text(encoding='utf-8')
+    listed = re.search(r'^/\* hottest: (.*) \*/$', text, re.M)
+    if listed:
+        return set(listed[1].split())
     names = []
-    for name in re.findall(r' \.text\.(func_[0-9A-F]{8}\w*) ', order.read_text(encoding='utf-8')):
+    for name in re.findall(r' \.text\.(func_[0-9A-F]{8}\w*) ', text):
         if name not in names:
             names.append(name)
     return set(names[:count])
@@ -93,7 +96,7 @@ def candidates(texts, wraps, max_lines, hot=frozenset(), hot_max_lines=0):
     cands = {}
     for name, (line, body) in defs.items():
         limit = max(max_lines, hot_max_lines) if name in hot else max_lines
-        if name in wraps or not re.match(r'^func_[0-9A-F]{8}', name) or body.count('\n') > limit:
+        if name in wraps or not re.match(r'^(?:func|rr_\w+)_[0-9A-F]{8}', name) or body.count('\n') > limit:
             continue
         inner = body[body.index('{'):]
         callees = sorted(set(STATIC_CALL.findall(inner)))

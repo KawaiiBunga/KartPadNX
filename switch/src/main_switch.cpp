@@ -574,6 +574,7 @@ extern "C" void kartpad_request_return_to_launcher() {
   kartpad_log_shutdown();
   LoadLauncherNext();
   ParkOtherThreads();
+  KartPadStopMotors();
 }
 
 extern "C" bool kartpad_has_return_path() {

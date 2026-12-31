@@ -30,9 +30,11 @@ def functions(text):
 
 
 def skip_offsets(body):
-    """N for every `ctx->lr = rX` whose rX holds this function's incoming LR plus N."""
+    """N for every `ctx->lr = rX` whose rX holds this function's incoming LR plus N, on every path or only on
+    the one that falls through the addition (Retro Rewind's hook at 0x807A1A54 skips a call when its pointer is null)."""
     found = set()
-    for m in re.finditer(r'^    (r\d+) = \(\1 \+ (\d+)\);\r?\n    ctx->lr = \1;', body, re.M):
+    for m in re.finditer(r'^    (r\d+) = \(\1 \+ (\d+)\);\r?\n(?:(?:[{}]|\[\[maybe_unused\]\] loc_\w+:|#line .*|//.*)?\r?\n)*'
+                         r'    ctx->lr = \1;', body, re.M):
         reg, before, n = m.group(1), body[:m.start()], int(m.group(2))
         origin = re.findall(r'^    %s = (.+?);\r?$' % reg, before, re.M)
         if not origin:
@@ -96,6 +98,11 @@ def place_label(body, target, rel):
     if pattern is None:
         return 'unhandled instruction at the target'
     hits = list(pattern.finditer(block))
+    if not hits and insn[0] == 'lwz' and insn[2] == 1:
+        # The translator leaves out the reload of an unused return address (GuestReturnAddress): `rN = 0;`, and no mtlr.
+        hits = list(re.finditer(r'^    r%d = 0;\r?$' % insn[1], block, re.M))
+    elif not hits and insn[0] == 'mtlr' and (after := statement_pattern(decode(struct.unpack('>I', rel[off + 4:off + 8])[0]))):
+        hits = list(after.finditer(block))
     if len(hits) != 1:
         return f'{insn[0]} statement matches {len(hits)} times in its block'
     at = a + hits[0].start()

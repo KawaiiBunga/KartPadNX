@@ -252,21 +252,6 @@ extern "C" void MkwReportNativeScene() {
     counts = {};
 }
 
-extern "C" void GX_HLE_SubmitBP(uint32_t word) {
-    if (GxHle::Deferring()) {
-        // Same bytes the FIFO fallback below writes; the HLE thread's parser applies them.
-        GxHle::AppendU8(0x61u);
-        GxHle::AppendU32(word);
-        return;
-    }
-    if (!IsDisplayListActive() && !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0) {
-        GXApplyBPReg(static_cast<uint8_t>(word >> 24), word & 0x00ffffffu);
-        return;
-    }
-    HleFifoWrite(0x61u, 1);
-    HleFifoWrite(word, 4);
-}
-
 bool MkwNativeModelSubmit(CpuContext* ctx) __attribute__((weak));
 
 bool MkwTryNativeModelSubmission(CpuContext* ctx) {

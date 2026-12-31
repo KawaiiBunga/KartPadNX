@@ -57,14 +57,8 @@ struct Layout {
   int refs = 1;
 };
 std::unordered_map<WGPUBindGroupLayout, Layout> layouts;
-std::unordered_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
-uint64_t groupGeneration = 1;
+std::atomic<uint64_t> bindGroupCreates{0};
 } // namespace kd
-
-// Object creation, external references and native queue operations share an
-// order. In particular, Dawn may return an interned handle from a concurrent
-// Create call.
-std::recursive_mutex &kartpad_deko_object_mutex() { return kd::mutex; }
 
 extern "C" {
 WGPUBuffer __wrap_wgpuDeviceCreateBuffer(WGPUDevice d, const WGPUBufferDescriptor *desc) {
@@ -185,38 +179,43 @@ void __wrap_wgpuBindGroupLayoutRelease(WGPUBindGroupLayout h) {
   __real_wgpuBindGroupLayoutRelease(h);
 }
 
-// Called by dk_objects.cpp's bind-group lifetime wrappers.
-void kartpad_deko_group_create(WGPUBindGroup h, const WGPUBindGroupDescriptor *d) {
-  kd::Lock l(kd::mutex);
-  auto g = std::make_shared<kd::Group>();
-  auto dyn = kd::layouts[d->layout].dynamic;
+uint64_t kartpad_deko_bind_group_creates() { return kd::bindGroupCreates.load(std::memory_order_relaxed); }
+WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice, const WGPUBindGroupDescriptor *d) {
+  kd::bindGroupCreates.fetch_add(1, std::memory_order_relaxed);
+  auto *g = new kd::Group;
+  g->entries.reserve(d->entryCount);
+  bool buffers = false;
   for (size_t i = 0; i < d->entryCount; ++i) {
     const auto &e = d->entries[i];
     kd::Binding b{};
     b.binding = e.binding;
-    if (e.buffer) {
-      b.buffer = kd::required(kd::buffers, e.buffer, __func__);
-      b.offset = e.offset;
-      b.size = e.size == WGPU_WHOLE_SIZE ? b.buffer->size - e.offset : e.size;
-      auto it = std::find(dyn.begin(), dyn.end(), e.binding);
-      if (it != dyn.end())
-        b.dynamic = it - dyn.begin();
-    }
     if (e.textureView)
       b.view = kd::keep(e.textureView);
     if (e.sampler)
       b.sampler = kd::keep(e.sampler);
+    buffers |= e.buffer != nullptr;
+    if (e.binding < g->index.size())
+      g->index[e.binding] = uint8_t(i + 1);
     g->entries.push_back(std::move(b));
   }
-  kd::groups[h] = g;
-  ++kd::groupGeneration;
-}
-void kartpad_deko_group_ref(WGPUBindGroup h, int n) {
-  kd::Lock l(kd::mutex);
-  auto it = kd::groups.find(h);
-  if (it != kd::groups.end() && (it->second->refs += n) == 0) {
-    kd::groups.erase(it);
-    ++kd::groupGeneration;
+  if (buffers) {  // the texture groups, all but a handful, need no lock
+    kd::Lock l(kd::mutex);
+    const auto &dyn = kd::layouts[d->layout].dynamic;
+    for (size_t i = 0; i < d->entryCount; ++i) {
+      const auto &e = d->entries[i];
+      if (!e.buffer)
+        continue;
+      auto &b = g->entries[i];
+      b.buffer = kd::required(kd::buffers, e.buffer, __func__);
+      b.offset = e.offset;
+      b.size = e.size == WGPU_WHOLE_SIZE ? b.buffer->size - e.offset : e.size;
+      const auto it = std::find(dyn.begin(), dyn.end(), e.binding);
+      if (it != dyn.end())
+        b.dynamic = int(it - dyn.begin());
+    }
   }
+  return reinterpret_cast<WGPUBindGroup>(g);
 }
+void __wrap_wgpuBindGroupAddRef(WGPUBindGroup h) { kd::group(h)->refs.fetch_add(1, std::memory_order_relaxed); }
+void __wrap_wgpuBindGroupRelease(WGPUBindGroup h) { kd::drop(kd::group(h)); }
 }

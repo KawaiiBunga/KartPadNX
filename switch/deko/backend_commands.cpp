@@ -1,9 +1,11 @@
 // Native deko3d adapter, part 3: command recording and replay. Encoders and render passes
 // record closures; queue submission replays them into the frame's deko3d command buffer, where
-// the draw state (bindings, pipeline, split RGB/alpha blending) is applied. See
+// the draw state (bindings, pipeline) is applied. See
 // backend_internal.h for the whole adapter.
 #include <switch.h>
 #include "backend_internal.h"
+#include <bit>
+#include <set>
 #include <cstdlib>
 #include <thread>
 #include "copy_fsh_dksh.h"
@@ -19,12 +21,6 @@ extern "C" int kartpad_gpu_transition_guard(void) __attribute__((weak));
 extern "C" int kartpad_opt(const char *key, int fallback) __attribute__((weak));
 
 namespace kd {
-std::unordered_map<WGPUCommandEncoder, std::shared_ptr<Commands>> encoders;
-std::unordered_map<WGPUCommandEncoder, int> encoderRefs;
-std::unordered_map<WGPUCommandBuffer, std::pair<std::shared_ptr<Commands>, int>> commands;
-std::unordered_map<WGPURenderPassEncoder, Pass> passes;
-WGPURenderPassEncoder lastPassHandle = nullptr;
-Pass *lastPass = nullptr;
 State state;
 #if defined(COS_DK_GPU_CHECKPOINTS) || defined(COS_DK_GPU_FLUSHES)
 namespace {
@@ -130,9 +126,9 @@ uint64_t breadcrumb_value(uint64_t serial) {
   return reinterpret_cast<volatile const uint64_t *>(gpuReports.cpu)[(serial % kGpuBreadcrumbs) * 2];
 }
 void breadcrumb_context(Breadcrumb &record) {
-  const auto &p = state.pipeline;
-  const auto *v = state.target ? find_view(state.target.Get()) : nullptr;
-  const auto *d = state.depthTarget ? find_view(state.depthTarget.Get()) : nullptr;
+  const auto *p = state.pipeline;
+  const auto *v = state.target;
+  const auto *d = state.depthTarget;
   const auto *t = v ? v->tex : nullptr;
   record.vs = p && p->vs.shader ? p->vs.shader->glslHash : 0;
   record.fs = p && p->fs.shader ? p->fs.shader->glslHash : 0;
@@ -745,103 +741,153 @@ void swdk::gpu_timing_report(double presents) {
 }
 
 namespace kd {
-Binding *binding(BoundGroup &g, uint32_t b) {
-  if (g.group)
-    for (auto &e : g.group->entries)
-      if (e.binding == b)
-        return &e;
-  return nullptr;
+uint64_t offset(const BoundGroup &g, const Binding &b) {
+  return b.offset + (b.dynamic >= 0 && size_t(b.dynamic) < g.offsets.size() ? g.offsets[b.dynamic] : 0);
 }
-uint64_t offset(BoundGroup &g, Binding &b) {
-  return b.offset +
-         (b.dynamic >= 0 && size_t(b.dynamic) < g.offsets.size() ? g.offsets[b.dynamic] : 0);
-}
-void bind_stage(Stage &s, DkStage stage) {
-  const uint32_t cacheStage = stage == DkStage_Vertex ? 0 : 1;
-  const auto dirty = [](uint32_t group) { return group < 32 && (state.dirtyGroups >> group & 1u) != 0; };
-  for (auto &slot : s.slots) {
-    if (slot.group >= state.groups.size())
-      fatal("Invalid bind group");
-    if (!dirty(slot.group) && !(slot.kind == SlotBinding::Kind::Sampler && dirty(slot.samplerGroup)))
-      continue;
-    auto &g = state.groups[slot.group];
-    auto *b = binding(g, slot.binding);
-    if (slot.kind == SlotBinding::Kind::Sampler) {
-      auto *sampler = slot.samplerGroup < state.groups.size()
-                          ? binding(state.groups[slot.samplerGroup], slot.samplerBinding)
-                          : nullptr;
-      const DkResHandle h =
-          texture_handle(b ? find_view(b->view.Get()) : nullptr,
-                         sampler ? find_sampler(sampler->sampler.Get()) : nullptr);
-      if (state.bindings.texture(cacheStage, slot.slot, h))
-        dkCmdBufBindTextures(R.cmd, stage, slot.slot, &h, 1);
-    } else if (b && b->buffer) {
-      uint64_t off = offset(g, *b);
+// Binds what the pipeline's slots read from the groups that changed.
+void bind_slots(const BindingPlan &plan) {
+  const auto binding_of = [](uint32_t group, uint32_t binding) {
+    auto *found = group < kGroups ? state.groups[group].group : nullptr;
+    return found ? found->find(binding) : nullptr;
+  };
+  DkResHandle handles[32];
+  uint32_t first = 0, count = 0;
+  DkStage stage = DkStage_Vertex;
+  const auto flush = [&] {
+    if (count)
+      dkCmdBufBindTextures(R.cmd, stage, first, handles, count);
+    count = 0;
+  };
+  for (uint32_t dirty = state.dirtyGroups; dirty; dirty &= dirty - 1) {
+    const uint32_t index = uint32_t(std::countr_zero(dirty));
+    auto &g = state.groups[index];
+    for (const PlanSlot &s : plan[index]) {
+      const DkStage slotStage = s.stage ? DkStage_Fragment : DkStage_Vertex;
+      if (s.kind == SlotBinding::Kind::Sampler) {
+        auto *b = binding_of(s.group, s.binding);
+        auto *sampler = binding_of(s.samplerGroup, s.samplerBinding);  // none: textureLoad
+        const DkResHandle h = texture_handle(b ? find_view(b->view.Get()) : nullptr,
+                                             sampler ? find_sampler(sampler->sampler.Get()) : nullptr);
+        if (!state.bindings.texture(s.stage, s.slot, h))
+          continue;
+        if (count && (slotStage != stage || s.slot != first + count || count == std::size(handles)))
+          flush();
+        if (!count) {
+          first = s.slot;
+          stage = slotStage;
+        }
+        handles[count++] = h;
+        continue;
+      }
+      auto *b = g.group ? g.group->find(s.binding) : nullptr;
+      if (!b || !b->buffer)
+        fatal("Missing buffer binding %u:%u", index, s.binding);
+      const uint64_t off = offset(g, *b);
       if (off > b->buffer->size)
         fatal("Buffer binding offset out of bounds");
-      uint64_t n = std::min(b->size, b->buffer->size - off);
-      if (slot.kind == SlotBinding::Kind::Uniform &&
-          state.bindings.uniform(cacheStage, slot.slot, b->buffer->mem.gpu + off, n))
-        dkCmdBufBindUniformBuffer(R.cmd, stage, slot.slot, b->buffer->mem.gpu + off, n);
-      else if (slot.kind == SlotBinding::Kind::Storage &&
-               state.bindings.storage(cacheStage, slot.slot, b->buffer->mem.gpu + off, n))
-        dkCmdBufBindStorageBuffer(R.cmd, stage, slot.slot, b->buffer->mem.gpu + off, n);
-    } else if (slot.kind != SlotBinding::Kind::Immediates)
-      fatal("Missing buffer binding %u:%u", slot.group, slot.binding);
+      const uint64_t n = std::min(b->size, b->buffer->size - off);
+      const DkGpuAddr address = b->buffer->mem.gpu + off;
+      if (s.kind == SlotBinding::Kind::Uniform) {
+        if (state.bindings.uniform(s.stage, s.slot, address, n))
+          dkCmdBufBindUniformBuffer(R.cmd, slotStage, s.slot, address, n);
+      } else if (state.bindings.storage(s.stage, s.slot, address, n)) {
+        dkCmdBufBindStorageBuffer(R.cmd, slotStage, s.slot, address, n);
+      }
+    }
   }
+  flush();
+  state.dirtyGroups = 0;
 }
-bool bind_pipeline() {
-  auto p = state.pipeline;
+const BindingPlan *binding_plan(const Pipeline &p) {
+  static std::set<BindingPlan> known;
+  BindingPlan plan;
+  for (uint8_t stage = 0; stage < 2; ++stage)
+    for (const SlotBinding &s : (stage ? p.fs : p.vs).slots) {
+      if (s.kind == SlotBinding::Kind::Immediates)
+        continue;
+      const bool image = s.kind == SlotBinding::Kind::Sampler;
+      const uint32_t samplerGroup = image ? std::min(s.samplerGroup, kGroups) : 0;  // kGroups: read without a sampler
+      if (s.group >= kGroups || s.slot >= 32)
+        fatal("Invalid bind group");
+      const PlanSlot slot{stage, s.kind, uint8_t(s.slot), uint8_t(s.group), uint8_t(samplerGroup),
+                          s.binding, image ? s.samplerBinding : 0};
+      plan[s.group].push_back(slot);
+      if (image && samplerGroup != s.group && samplerGroup < kGroups)
+        plan[samplerGroup].push_back(slot);  // a new sampler group changes the slot too
+    }
+  for (auto &slots : plan)
+    std::sort(slots.begin(), slots.end());
+  return &*known.insert(std::move(plan)).first;
+}
+// The command words `emit` writes, without sending them.
+template <class F> Words command_words(F &&emit) {
+  static const DkCmdBuf recorder = [] {
+    DkCmdBufMaker m;
+    dkCmdBufMakerDefaults(&m, R.device);
+    return dkCmdBufCreate(&m);
+  }();
+  uint32_t words[512];
+  dkCmdBufBeginCaptureCmds(recorder, words, std::size(words));
+  emit(recorder);
+  return {words, words + dkCmdBufEndCaptureCmds(recorder)};
+}
+// A pipeline's first draw: its state as command words.
+void prepare(Pipeline &p) {
+  if (!shader_usable(p.vs.shader) || !shader_usable(p.fs.shader))
+    fatal("Native shader could not be loaded");
+  static std::set<Words> known;
+  const auto intern = [](Words words) { return &*known.insert(std::move(words)).first; };
+  p.words[0] = intern(command_words([&](DkCmdBuf c) {
+    const DkShader *shaders[] = {&p.vs.shader->shader, &p.fs.shader->shader};
+    dkCmdBufBindShaders(c, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+  }));
+  p.words[1] = intern(command_words([&](DkCmdBuf c) {
+    dkCmdBufBindRasterizerState(c, &p.raster);
+    dkCmdBufSetDepthBias(c, p.bias[0], p.bias[1], p.bias[2]);
+  }));
+  p.words[2] = intern(command_words([&](DkCmdBuf c) { dkCmdBufBindDepthStencilState(c, &p.depth); }));
+  // deko3d 0.5.0 sends the colour's destination factor for the alpha one too (the last word of the blend
+  // state) and never turns the separate alpha equation on (IndependentBlend[0].SeparateAlpha, method 0x780).
+  Words color = command_words([&](DkCmdBuf c) {
+    dkCmdBufBindColorState(c, &p.color);
+    dkCmdBufBindColorWriteState(c, &p.write);
+    dkCmdBufBindBlendStates(c, 0, &p.blend, 1);
+  });
+  auto alpha = p.blend;
+  alpha.dstColorBlendFactor = alpha.dstAlphaBlendFactor;
+  color.back() = command_words([&](DkCmdBuf c) { dkCmdBufBindBlendStates(c, 0, &alpha, 1); }).back();
+  color.push_back(0x80010780u);
+  p.words[3] = intern(std::move(color));
+  p.words[4] = intern(command_words([&](DkCmdBuf c) {
+    dkCmdBufBindVtxAttribState(c, p.attributes.empty() ? nullptr : p.attributes.data(), p.attributes.size());
+    dkCmdBufBindVtxBufferState(c, p.vertexStates.empty() ? nullptr : p.vertexStates.data(), p.vertexStates.size());
+  }));
+  p.plan = binding_plan(p);
+}
+void bind_pipeline() {
+  Pipeline *p = state.pipeline;
   if (!p)
     fatal("Draw without pipeline");
-  if (!shader_usable(p->vs.shader) || !shader_usable(p->fs.shader))
-    fatal("Native shader could not be loaded");
-  p->vs.shader->usedDraws.fetch_add(1, std::memory_order_relaxed);
-  p->fs.shader->usedDraws.fetch_add(1, std::memory_order_relaxed);
+  if (state.boundPipeline != p) {
+    if (!p->plan)
+      prepare(*p);
+    for (size_t i = 0; i < p->words.size(); ++i)
+      if (state.words[i] != p->words[i]) {
+        state.words[i] = p->words[i];
+        dkCmdBufReplayCmds(R.cmd, state.words[i]->data(), uint32_t(state.words[i]->size()));
+      }
+    // Bindings live in slots of their own, which no pipeline state touches: they stay until the plan changes.
+    if (state.plan != p->plan) {
+      state.plan = p->plan;
+      state.dirtyGroups = (1u << kGroups) - 1;
+    }
+    state.boundPipeline = p;
+  }
+  for (auto *shader : {p->vs.shader, p->fs.shader})  // only this thread writes the count
+    shader->usedDraws.store(shader->usedDraws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   code_make_visible();
-  if (state.boundPipeline != p.get()) {
-    // Pipeline binds and any fixed/native helper may change driver-side state.
-    // A pass reset clears these too; never carry bindings across render passes.
-    state.bindings.invalidate();
-    const DkShader *shaders[] = {&p->vs.shader->shader, &p->fs.shader->shader};
-    dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
-    dkCmdBufBindRasterizerState(R.cmd, &p->raster);
-    dkCmdBufBindDepthStencilState(R.cmd, &p->depth);
-    dkCmdBufBindColorState(R.cmd, &p->color);
-    dkCmdBufBindColorWriteState(R.cmd, &p->write);
-    auto blend = p->blend;
-    if ((p->write.masks & 15) == DkColorMask_A)
-      blend.dstColorBlendFactor = blend.dstAlphaBlendFactor;
-    dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);
-    dkCmdBufSetDepthBias(R.cmd, p->bias[0], p->bias[1], p->bias[2]);
-    dkCmdBufBindVtxAttribState(R.cmd, p->attributes.empty() ? nullptr : p->attributes.data(),
-                               p->attributes.size());
-    dkCmdBufBindVtxBufferState(R.cmd, p->vertexStates.empty() ? nullptr : p->vertexStates.data(),
-                               p->vertexStates.size());
-    state.boundPipeline = p.get();
-    state.splitAlphaDirty = false;
-  } else if (state.splitAlphaDirty) {
-    // The second alpha-only draw changed only these three states. Preserve
-    // shaders and resource bindings instead of invalidating the full pipeline
-    // after every translucent UI/material draw.
-    dkCmdBufBindDepthStencilState(R.cmd, &p->depth);
-    dkCmdBufBindColorWriteState(R.cmd, &p->write);
-    auto blend = p->blend;
-    if ((p->write.masks & 15) == DkColorMask_A)
-      blend.dstColorBlendFactor = blend.dstAlphaBlendFactor;
-    dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);
-    state.splitAlphaDirty = false;
-  }
-  if (state.boundBindingGeneration != state.bindings.generation) {
-    state.boundBindingGeneration = state.bindings.generation;
-    state.dirtyGroups = ~0u;
-  }
-  if (state.dirtyGroups != 0) {
-    bind_stage(p->vs, DkStage_Vertex);
-    bind_stage(p->fs, DkStage_Fragment);
-    state.dirtyGroups = 0;
-  }
-  return true;
+  if (state.dirtyGroups != 0)
+    bind_slots(*p->plan);
 }
 #ifdef COS_DK_DEBUG_LIB
 #include "gx_probe.inc"
@@ -858,42 +904,18 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
 #endif
   ++state.draws;
   ++g_work.draws;
-  auto p = state.pipeline;
+  const auto *p = state.pipeline;
   const bool timed = drawTiming.active && drawTiming.info.size() < kDrawMarks / 2;
   if (timed)
     draw_mark(uint32_t(drawTiming.info.size() * 2));
-  auto issue = [&] {
-    if (indexed) {
-      if (!state.index)
-        fatal("Missing index buffer");
-      if (state.bindings.index(state.index->mem.gpu + state.indexOffset, state.indexFormat))
-        dkCmdBufBindIdxBuffer(R.cmd, state.indexFormat, state.index->mem.gpu + state.indexOffset);
-      dkCmdBufDrawIndexed(R.cmd, p->topology, count, instances, first, base, firstInstance);
-    } else
-      dkCmdBufDraw(R.cmd, p->topology, count, instances, first, firstInstance);
-  };
-  // deko3d 0.5.0 uses dstColorBlendFactor for destination alpha. Preserve both
-  // equations by writing RGB first and alpha second when their factors differ.
-  if ((p->color.blendEnableMask & 1) &&
-      p->blend.dstColorBlendFactor != p->blend.dstAlphaBlendFactor && (p->write.masks & 15) == 15) {
-    auto cw = p->write;
-    dkColorWriteStateSetMask(&cw, 0, DkColorMask_RGB);
-    dkCmdBufBindColorWriteState(R.cmd, &cw);
-    issue();
-    dkColorWriteStateSetMask(&cw, 0, DkColorMask_A);
-    dkCmdBufBindColorWriteState(R.cmd, &cw);
-    auto b = p->blend;
-    b.dstColorBlendFactor = b.dstAlphaBlendFactor;
-    dkCmdBufBindBlendStates(R.cmd, 0, &b, 1);
-    auto d = p->depth;
-    if (d.depthWriteEnable)
-      d.depthCompareOp = DkCompareOp_Equal;
-    d.depthWriteEnable = false;
-    dkCmdBufBindDepthStencilState(R.cmd, &d);
-    issue();
-    state.splitAlphaDirty = true;
+  if (indexed) {
+    if (!state.index)
+      fatal("Missing index buffer");
+    if (state.bindings.index(state.index->mem.gpu + state.indexOffset, state.indexFormat))
+      dkCmdBufBindIdxBuffer(R.cmd, state.indexFormat, state.index->mem.gpu + state.indexOffset);
+    dkCmdBufDrawIndexed(R.cmd, p->topology, count, instances, first, base, firstInstance);
   } else {
-    issue();
+    dkCmdBufDraw(R.cmd, p->topology, count, instances, first, firstInstance);
   }
   if (timed) {
     draw_mark(uint32_t(drawTiming.info.size() * 2 + 1));
@@ -1065,138 +1087,115 @@ extern "C" void kartpad_deko_log_failure_context() {
 #if defined(COS_DK_GPU_CHECKPOINTS) || defined(COS_DK_GPU_FLUSHES)
   kd::log_gpu_operation_context();
 #endif
-  const auto pipeline = kd::state.pipeline;
-  const auto *view = kd::state.target ? kd::find_view(kd::state.target.Get()) : nullptr;
+  const auto *pipeline = kd::state.pipeline;
+  const auto *view = kd::state.target;
   const auto *texture = view ? view->tex : nullptr;
   std::fprintf(stderr,
       "[gpu-submit] frame=%llu submits=%llu pass_draws=%llu pipeline=%s "
-      "vs=%016llx fs=%016llx target=%s (%ux%u) buffers=%zu pipelines=%zu\n",
+      "vs=%016llx fs=%016llx target=%s (%ux%u) buffers=%zu\n",
       static_cast<unsigned long long>(swdk::R.frame + 1),
       static_cast<unsigned long long>(stats.submits),
       static_cast<unsigned long long>(kd::state.draws), pipeline ? pipeline->label.c_str() : "<none>",
       static_cast<unsigned long long>(pipeline && pipeline->vs.shader ? pipeline->vs.shader->glslHash : 0),
       static_cast<unsigned long long>(pipeline && pipeline->fs.shader ? pipeline->fs.shader->glslHash : 0),
       texture ? texture->label.c_str() : "<none>", texture ? texture->width : 0,
-      texture ? texture->height : 0, kd::buffers.size(), kd::pipelines.size());
+      texture ? texture->height : 0, kd::buffers.size());
+}
+
+void kd::BeginPass::operator()() {
+  if (skip)
+    return;
+  GpuCheckpoint checkpoint("begin render pass");
+  open();
+  barrier(R.zcull ? DkInvalidateFlags_Zcull : 0u, true);  // perf.cfg gpu_zcull: device.cpp
+  timing_mark(nullptr);
+  state.reset();
+  if (draw_timing_enabled())
+    state.passLabel = label;
+  auto *v = find_view(view.Get());
+  auto *d = depth ? find_view(depth.Get()) : nullptr;
+  if (!v || !v->tex->valid)
+    fatal("Invalid native render target");
+  const uint32_t width = v->tex->width >> v->baseMip, height = v->tex->height >> v->baseMip;
+  if (trace_frame())
+    dklog("trace: frame %llu pass %s -> %s %ux%u%s, depth %s, clear colour %d depth %d",
+          (unsigned long long)R.frame + 1, label.c_str(), v->tex->label.c_str(), width, height,
+          v->tex->hwCompression ? " (c)" : "", d ? d->tex->label.c_str() : "none", int(clear), int(clearDepth && d));
+  const DkImageView *targets[] = {&v->view};
+  const uint64_t pixels = uint64_t(width) * height;
+  ++g_work.passes;
+  g_work.passPixels += pixels;
+  dkCmdBufBindRenderTargets(R.cmd, targets, 1, d ? &d->view : nullptr);
+  set_view(0, 0, width, height);
+  state.target = v;
+  state.depthTarget = d;
+  state.viewport = {0, 0, float(width), float(height), 0, 1};
+  state.scissor = {0, 0, width, height};
+  if (clear) {
+    const float c[] = {float(color.r), float(color.g), float(color.b), float(color.a)};
+    dkCmdBufClearColor(R.cmd, 0, DkColorMask_RGBA, c);
+    ++g_work.clears;
+    g_work.clearPixels += pixels;
+  }
+  if (clearDepth && d) {
+    dkCmdBufClearDepthStencil(R.cmd, true, z, 0, 0);
+    ++g_work.clears;
+    g_work.clearPixels += pixels;
+  }
+  checkpoint.finish(true);
 }
 
 extern "C" {
-WGPUCommandEncoder __wrap_wgpuDeviceCreateCommandEncoder(WGPUDevice d,
-                                                         const WGPUCommandEncoderDescriptor *desc) {
-  auto h = __real_wgpuDeviceCreateCommandEncoder(d, desc);
-  kd::Lock l(kd::mutex);
-  kd::encoders[h] = std::make_shared<kd::Commands>();
-  kd::encoderRefs[h] = 1;
-  return h;
+WGPUCommandEncoder __wrap_wgpuDeviceCreateCommandEncoder(WGPUDevice, const WGPUCommandEncoderDescriptor *) {
+  return reinterpret_cast<WGPUCommandEncoder>(new kd::Encoder);
 }
 void __wrap_wgpuCommandEncoderAddRef(WGPUCommandEncoder h) {
-  kd::Lock l(kd::mutex);
-  ++kd::encoderRefs[h];
-  __real_wgpuCommandEncoderAddRef(h);
+  kd::encoder(h)->refs.fetch_add(1, std::memory_order_relaxed);
 }
-void __wrap_wgpuCommandEncoderRelease(WGPUCommandEncoder h) {
-  kd::Lock l(kd::mutex);
-  if (!--kd::encoderRefs[h]) {
-    kd::encoders.erase(h);
-    kd::encoderRefs.erase(h);
-  }
-  __real_wgpuCommandEncoderRelease(h);
-}
-WGPUCommandBuffer __wrap_wgpuCommandEncoderFinish(WGPUCommandEncoder h,
-                                                  const WGPUCommandBufferDescriptor *desc) {
-  auto b = __real_wgpuCommandEncoderFinish(h, desc);
-  kd::Lock l(kd::mutex);
-  kd::commands[b] = {kd::required(kd::encoders, h, __func__), 1};
-  return b;
+void __wrap_wgpuCommandEncoderRelease(WGPUCommandEncoder h) { kd::drop(kd::encoder(h)); }
+// The command buffer is the encoder: nothing may be recorded after Finish.
+WGPUCommandBuffer __wrap_wgpuCommandEncoderFinish(WGPUCommandEncoder h, const WGPUCommandBufferDescriptor *) {
+  __wrap_wgpuCommandEncoderAddRef(h);
+  return reinterpret_cast<WGPUCommandBuffer>(h);
 }
 void __wrap_wgpuCommandBufferAddRef(WGPUCommandBuffer h) {
-  kd::Lock l(kd::mutex);
-  ++kd::required(kd::commands, h, __func__).second;
-  __real_wgpuCommandBufferAddRef(h);
+  __wrap_wgpuCommandEncoderAddRef(reinterpret_cast<WGPUCommandEncoder>(h));
 }
 void __wrap_wgpuCommandBufferRelease(WGPUCommandBuffer h) {
-  kd::Lock l(kd::mutex);
-  auto it = kd::commands.find(h);
-  if (it != kd::commands.end() && !--it->second.second)
-    kd::commands.erase(it);
-  __real_wgpuCommandBufferRelease(h);
+  __wrap_wgpuCommandEncoderRelease(reinterpret_cast<WGPUCommandEncoder>(h));
 }
 WGPURenderPassEncoder
-__wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e,
-                                         const WGPURenderPassDescriptor *desc) {
-  auto p = __real_wgpuCommandEncoderBeginRenderPass(e, desc);
-  kd::Lock l(kd::mutex);
-  auto view = kd::keep(desc->colorAttachments[0].view);
-  if (kd::lastPassHandle == p)
-    kd::lastPassHandle = nullptr;
-  kd::passes[p] = {kd::required(kd::encoders, e, __func__), view, kd::str(desc->label)};
-  auto depth = desc->depthStencilAttachment ? kd::keep(desc->depthStencilAttachment->view)
-                                            : wgpu::TextureView{};
-  auto color = desc->colorAttachments[0].clearValue;
-  bool clear = desc->colorAttachments[0].loadOp == WGPULoadOp_Clear;
-  bool clearDepth =
-      desc->depthStencilAttachment && desc->depthStencilAttachment->depthLoadOp == WGPULoadOp_Clear;
-  float z = desc->depthStencilAttachment ? desc->depthStencilAttachment->depthClearValue : 1;
-  auto &newPass = kd::passes[p];
-  newPass.skip = std::make_shared<bool>(false);
-  newPass.work = clear || clearDepth;
-  kd::record(e, [view, depth, color, clear, clearDepth, z, label = newPass.label, skip = newPass.skip] {
-    if (*skip)
-      return;
-    kd::GpuCheckpoint checkpoint("begin render pass");
-    kd::open();
-    kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u, true);  // perf.cfg gpu_zcull: device.cpp
-    kd::timing_mark(nullptr);
-    kd::state = {};
-    if (kd::draw_timing_enabled())
-      kd::state.passLabel = label;
-    auto *v = kd::find_view(view.Get());
-    auto *d = depth ? kd::find_view(depth.Get()) : nullptr;
-    if (!v || !v->tex->valid)
-      swdk::fatal("Invalid native render target");
-    if (kd::trace_frame())
-      swdk::dklog("trace: frame %llu pass %s -> %s %ux%u%s, depth %s, clear colour %d depth %d",
-                  (unsigned long long)swdk::R.frame + 1, label.c_str(), v->tex->label.c_str(),
-                  v->tex->width >> v->baseMip, v->tex->height >> v->baseMip, v->tex->hwCompression ? " (c)" : "",
-                  d ? d->tex->label.c_str() : "none", int(clear), int(clearDepth && d));
-    const DkImageView *targets[] = {&v->view};
-    ++swdk::g_work.passes;
-    swdk::g_work.passPixels += uint64_t(v->tex->width >> v->baseMip) * (v->tex->height >> v->baseMip);
-    dkCmdBufBindRenderTargets(swdk::R.cmd, targets, 1, d ? &d->view : nullptr);
-    swdk::set_view(0, 0, v->tex->width >> v->baseMip, v->tex->height >> v->baseMip);
-    kd::state.target = view;
-    kd::state.depthTarget = depth;
-    kd::state.viewport = {
-        0, 0, float(v->tex->width >> v->baseMip), float(v->tex->height >> v->baseMip), 0, 1};
-    kd::state.scissor = {0, 0, v->tex->width >> v->baseMip, v->tex->height >> v->baseMip};
-    const uint64_t pixels = uint64_t(v->tex->width >> v->baseMip) * (v->tex->height >> v->baseMip);
-    if (clear) {
-      const float c[] = {float(color.r), float(color.g), float(color.b), float(color.a)};
-      dkCmdBufClearColor(swdk::R.cmd, 0, DkColorMask_RGBA, c);
-      ++swdk::g_work.clears;
-      swdk::g_work.clearPixels += pixels;
-    }
-    if (clearDepth && d) {
-      dkCmdBufClearDepthStencil(swdk::R.cmd, true, z, 0, 0);
-      ++swdk::g_work.clears;
-      swdk::g_work.clearPixels += pixels;
-    }
-    checkpoint.finish(true);
-  });
-  return p;
+__wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, const WGPURenderPassDescriptor *desc) {
+  const auto &target = desc->colorAttachments[0];
+  kd::BeginPass begin;
+  begin.view = kd::keep(target.view);
+  begin.label = kd::str(desc->label);
+  begin.color = target.clearValue;
+  begin.clear = target.loadOp == WGPULoadOp_Clear;
+  if (const auto *depth = desc->depthStencilAttachment) {
+    begin.depth = kd::keep(depth->view);
+    begin.clearDepth = depth->depthLoadOp == WGPULoadOp_Clear;
+    begin.z = depth->depthClearValue;
+  }
+  auto &recorded = kd::record(e, std::move(begin));
+  return reinterpret_cast<WGPURenderPassEncoder>(new kd::Pass{
+      .encoder = kd::Kept(kd::encoder(e)), .begin = &recorded, .work = recorded.clear || recorded.clearDepth});
 }
+void __wrap_wgpuRenderPassEncoderAddRef(WGPURenderPassEncoder p) {
+  kd::pass(p)->refs.fetch_add(1, std::memory_order_relaxed);
+}
+void __wrap_wgpuRenderPassEncoderRelease(WGPURenderPassEncoder p) { kd::drop(kd::pass(p)); }
+void __wrap_wgpuRenderPassEncoderPushDebugGroup(WGPURenderPassEncoder, WGPUStringView) {}
+void __wrap_wgpuRenderPassEncoderPopDebugGroup(WGPURenderPassEncoder) {}
+void __wrap_wgpuRenderPassEncoderInsertDebugMarker(WGPURenderPassEncoder, WGPUStringView) {}
 void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
-  kd::Lock l(kd::mutex);
   static const bool skipEmpty = !kartpad_opt || kartpad_opt("gpu_skip_empty_passes", 1) != 0;
-  const auto &pass = kd::required(kd::passes, p, __func__);
-  auto target = pass.target;
-  auto label = pass.label;
-  auto skip = pass.skip;
-  if (skipEmpty && !pass.work && skip)
-    *skip = true;
-  kd::record_pass(p, [target, label, skip] {
-    if (skip && *skip)
+  auto *begin = kd::pass(p)->begin;
+  begin->skip = skipEmpty && !kd::pass(p)->work;
+  kd::record_pass(p, [begin] {
+    if (begin->skip)
       return;
+    const std::string &label = begin->label;
     kd::GpuCheckpoint checkpoint("end render pass");
     // The zcull flag here too, so the next pass begin's barrier (which carries it) is deduplicated.
     kd::barrier(swdk::R.zcull ? DkInvalidateFlags_Zcull : 0u, true);
@@ -1204,7 +1203,7 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
     if (kd::trace_frame())
       swdk::dklog("trace:   %s end: %llu draws", label.c_str(), (unsigned long long)kd::state.draws);
     if (swdk::capture_frame()) {
-      auto *v = kd::find_view(target.Get());
+      auto *v = kd::state.target;
       if (v && v->tex->valid) {
         swdk::dklog("pixel pass: %s target=%s draws=%llu", label.c_str(), v->tex->label.c_str(),
                     (unsigned long long)kd::state.draws);
@@ -1212,12 +1211,13 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
                             std::max(1u, v->tex->height >> v->baseMip), v->tex->format,
                             label.c_str());
       }
-      if (auto pipeline = kd::state.pipeline) {
+      if (const auto *pipeline = kd::state.pipeline) {
         for (const auto *stage : {&pipeline->vs, &pipeline->fs}) {
           for (const auto &slot : stage->slots) {
             if (slot.kind != swdk::SlotBinding::Kind::Sampler)
               continue;
-            auto *b = kd::binding(kd::state.groups[slot.group], slot.binding);
+            auto *images = kd::state.groups[slot.group].group;
+            auto *b = images ? images->find(slot.binding) : nullptr;
             auto *source = b ? kd::find_view(b->view.Get()) : nullptr;
             swdk::dklog("pixel input: %s binding=%u:%u native_slot=%u texture=%s valid=%d",
                         label.c_str(), slot.group, slot.binding, slot.slot,
@@ -1235,49 +1235,33 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
     }
     checkpoint.finish(true);
   });
-  __real_wgpuRenderPassEncoderEnd(p);
-  if (kd::lastPassHandle == p)
-    kd::lastPassHandle = nullptr;
-  kd::passes.erase(p);
 }
 void __wrap_wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipeline h) {
-  kd::Lock l(kd::mutex);
-  auto pipe = kd::required(kd::pipelines, h, __func__);
-  kd::record_pass(p, [pipe] { kd::state.pipeline = pipe; });
+  kd::record_pass(p, [pipeline = kd::Kept(kd::pipeline(h))] { kd::state.pipeline = pipeline.object; });
+}
+static void set_group(uint32_t i, kd::Group *g, const std::array<uint32_t, 8> &offsets) {
+  auto &bound = kd::state.groups[i];
+  if (bound.group != g || bound.offsets != offsets) {
+    bound = {g, offsets};
+    kd::state.dirtyGroups |= 1u << i;
+  }
 }
 void __wrap_wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder p, uint32_t i, WGPUBindGroup h,
                                               size_t n, const uint32_t *offsets) {
-  kd::Lock l(kd::mutex);
   std::array<uint32_t, 8> o{};
   if (n > o.size())
     swdk::fatal("Too many dynamic offsets");
-  if (n)
-    std::copy_n(offsets, n, o.begin());
-  auto &pass = kd::pass_for(p);
-  if (h && i < pass.lastGroups.size() && pass.lastGroups[i] == h &&
-      pass.lastGroupsGeneration[i] == kd::groupGeneration) {
-    // The replay state already holds this group (set by this pass's earlier full record).
-    pass.commands->emplace_back([i, o] {
-      auto &bound = kd::state.groups[i];
-      if (bound.offsets != o) {
-        bound.offsets = o;
-        kd::state.dirtyGroups |= 1u << i;
-      }
-    });
-    return;
+  if (i >= kd::kGroups)
+    swdk::fatal("Invalid bind group");
+  std::copy_n(offsets, n, o.begin());
+  auto *g = kd::group(h);
+  auto &last = kd::pass(p)->lastGroups[i];
+  if (!g || last == g) {
+    kd::record_pass(p, [i, g, o] { set_group(i, g, o); });
+  } else {
+    last = g;
+    kd::record_pass(p, [i, o, kept = kd::Kept(g)] { set_group(i, kept.object, o); });
   }
-  auto g = h ? kd::required(kd::groups, h, __func__) : nullptr;
-  if (i < pass.lastGroups.size()) {
-    pass.lastGroups[i] = h;
-    pass.lastGroupsGeneration[i] = kd::groupGeneration;
-  }
-  pass.commands->emplace_back([i, g = std::move(g), o] {
-    auto &bound = kd::state.groups.at(i);
-    if (bound.group != g || bound.offsets != o) {
-      bound = {g, o};
-      kd::state.dirtyGroups |= 1u << i;
-    }
-  });
 }
 void __wrap_wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y, float w,
                                              float h, float near, float far) {
@@ -1321,6 +1305,32 @@ void kartpad_deko_pass_clear(WGPURenderPassEncoder p, const float color[4], bool
   });
 }
 
+void kartpad_deko_draw_gx(WGPURenderPassEncoder p, WGPURenderPipeline pipeline, WGPUBindGroup uniforms,
+                          unsigned uniformOffset, WGPUBindGroup textures, unsigned indexCount, unsigned instances,
+                          unsigned firstIndex) {
+  auto *pass = kd::pass(p);
+  for (const auto [index, handle] : {std::pair{1u, uniforms}, std::pair{2u, textures}})
+    if (auto *g = kd::group(handle); g && pass->lastGroups[index] != g) {
+      pass->lastGroups[index] = g;
+      kd::record_pass(p, [kept = kd::Kept(g)] {});  // only the reference
+    }
+  kd::record_pass_work(p, [pipeline = kd::pipeline(pipeline), uniforms = kd::group(uniforms), textures = kd::group(textures),
+                           uniformOffset, indexCount, instances, firstIndex] {
+    kd::state.pipeline = pipeline;
+    auto &uniform = kd::state.groups[1];
+    if (uniform.group != uniforms || uniform.offsets[0] != uniformOffset) {
+      uniform.group = uniforms;
+      uniform.offsets[0] = uniformOffset;
+      kd::state.dirtyGroups |= 1u << 1;
+    }
+    if (textures && kd::state.groups[2].group != textures) {
+      kd::state.groups[2].group = textures;
+      kd::state.dirtyGroups |= 1u << 2;
+    }
+    kd::draw(true, indexCount, instances, firstIndex, 0, 0);
+  });
+}
+
 extern "C" {
 void __wrap_wgpuRenderPassEncoderSetBlendConstant(WGPURenderPassEncoder p, const WGPUColor *color) {
   auto c = *color;
@@ -1331,7 +1341,7 @@ void __wrap_wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder p, WGPUBuf
   kd::Lock l(kd::mutex);
   auto b = kd::required(kd::buffers, h, __func__);
   kd::record_pass(p, [=] {
-    kd::state.index = b;
+    kd::state.index = b.get();
     kd::state.indexOffset = off;
     kd::state.indexFormat = fmt == WGPUIndexFormat_Uint32 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16;
   });
@@ -1365,7 +1375,8 @@ void __wrap_wgpuQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer *b) {
   kd::Lock l(kd::mutex);
   kd::open();
   for (size_t i = 0; i < n; ++i)
-    kd::required(kd::commands, b[i], __func__).first->run();
+    reinterpret_cast<kd::Encoder *>(b[i])->commands.run();
+  kd::state.reset();  // its plain pointers end with the command lists
   // Kick the GPU off now: dkQueueSubmitCommands only queues, so without a flush the frame's passes
   // waited for the presenter's dkQueuePresentImage at boundary + 6.5 ms (hw-gpu11: menus at
   // GPU span + ~8 ms per frame, 46-52 fps with 11-13 ms of GPU work). perf.cfg gpu_submit_kickoff 0: old.
@@ -1378,7 +1389,7 @@ void __wrap_wgpuQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer *b) {
   kd::gpu_operation_queue_submitted();
 #endif
   kd::retire_uploads();
-  __real_wgpuQueueSubmit(q, n, b);
+  __real_wgpuQueueSubmit(q, 0, nullptr);  // Dawn's own work: map callbacks and buffer serials
 }
 
 void __wrap_wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffer src, uint64_t so,

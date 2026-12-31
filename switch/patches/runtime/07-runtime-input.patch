@@ -204,7 +204,7 @@ diff --git a/runtime/src/hle/input/kpad.cpp b/runtime/src/hle/input/kpad.cpp
 diff --git a/runtime/src/hle/input/wpad.cpp b/runtime/src/hle/input/wpad.cpp
 --- a/runtime/src/hle/input/wpad.cpp
 +++ b/runtime/src/hle/input/wpad.cpp
-@@ -1,9 +1,11 @@
+@@ -1,9 +1,15 @@
  #include "hle_stubs.h"
  #include "memory.h"
 -#include "hle/controller_status_contract.h"
@@ -217,10 +217,34 @@ diff --git a/runtime/src/hle/input/wpad.cpp b/runtime/src/hle/input/wpad.cpp
 +#if defined(__SWITCH__) || defined(KARTPAD_CLASSIC_INPUT_HOST)
 +#include "kartpad_mobile_runtime_host.h"
 +#endif
++#if defined(__SWITCH__)
++#include "kartpad/android/gamepad_contract.h"
++#include "recomp_mod_loader.h"
++#endif
  
  #include <cstdint>
  
-@@ -107,19 +109,23 @@
+@@ -40,6 +46,19 @@
+     InvokeIndirectCpu(callback, &cpu);
+ }
+ 
++#if defined(__SWITCH__)
++// Input::WiiController's HasRumble says no to a Classic Controller: its motor is in the remote the
++// player isn't holding. Here they hold it, so its vtable entry becomes one that says yes
++// (Object::IsLodDisabled, "return true"). The vtable comes with StaticR.rel, long after WPADInit.
++void LetClassicControllersRumble()
++{
++    constexpr uint32_t kHasRumbleEntry = 0x808B2EA4u, kHasRumble = 0x805228DCu, kReturnTrue = 0x80680610u;
++    if (Memory::Read32(kHasRumbleEntry) == kHasRumble) Memory::Write32(kHasRumbleEntry, kReturnTrue);
++}
++[[maybe_unused]] const bool g_rumbleRegistered =
++    (RecompMod::RegisterPostRelInitializer(LetClassicControllersRumble), true);
++#endif
++
+ int32_t InitializeWpadLibrary()
+ {
+     g_state.contract.Initialize();
+@@ -107,19 +126,23 @@
  }
  PPC_NATIVE_OVERRIDE(801C0B9C, WPADSetDataFormat_HLE, int32_t, (uint32_t chan, int32_t format), (chan, format));
  
@@ -252,7 +276,16 @@ diff --git a/runtime/src/hle/input/wpad.cpp b/runtime/src/hle/input/wpad.cpp
          Memory::Write32(typePtr, WpadContract::kExtensionCore);
      }
      return WpadContract::kErrorNoController;
-@@ -133,16 +139,16 @@
+@@ -128,21 +151,25 @@
+ 
+ extern "C" void WPADControlMotor_HLE(uint32_t chan, uint32_t command)
+ {
++#if defined(__SWITCH__)
++    KartPadSetMotor(chan, kartpad::android::WpadMotorCommandEnablesRumble(command));
++#else
+     (void)chan;
+     (void)command;
++#endif
  }
  PPC_NATIVE_OVERRIDE(801C0EC4, WPADControlMotor_HLE, void, (uint32_t chan, uint32_t command), (chan, command));
  

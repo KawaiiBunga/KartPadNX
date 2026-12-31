@@ -54,7 +54,7 @@ EXE = '.exe' if IS_WIN else ''
 USER_AGENT = 'KartPadNX-Builder/1.0'
 EXPECT_DOL = '80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05'
 EXPECT_REL = '16d9d146112541fefea701ecb5bc1a496f9d50e4a752fbb5b6778e7c6399f67d'
-BASE_FUNCTION_COUNT = 29063  # 29065 before the native overrides of 0x8051AF84 (setMultiFrame, mp_60fps) and 0x801B1D0C (SCGetLanguage)
+BASE_FUNCTION_COUNT = 29123  # every native override in the runtime takes one function out
 ENTRY = '0x800060A4'
 TRANSFORM_PASSES = ('inject-scene-register-boundary', 'inject-archive-wait-checkpoint',
                     'inject-archive-call-boundary', 'fix-rr-menu-model-flow', 'inject-globe-scene-boundary',
@@ -62,14 +62,14 @@ TRANSFORM_PASSES = ('inject-scene-register-boundary', 'inject-archive-wait-check
 FETCH_DEPS = ('fmt', 'imgui', 'sqlite3', 'tracy', 'xxhash', 'zstd')
 PROFILES = {
     'base': {'build': 'build/switch-fullapp', 'translation': 'private/self-build/translation',
-             'app': 'KartPad-NX', 'nro': 'kartpad.nro', 'pgo': 'current', 'cpu_rewrites': False,
+             'app': 'KartPad-NX', 'nro': 'kartpad.nro', 'pgo': 'current',
              'variant': 'vanilla', 'payload': 'kartpad.nro.zst', 'pgo_renderer': True},
     # pgo_renderer: the profile was recorded with the current renderer sources (FullApp.cmake
     # KARTPAD_PGO_RENDERER). Both are: vanilla's j1-vanilla is Retro Rewind's i1-rr-cup restricted to
     # the runtime and the base functions that translate identically (private/perf/vanilla_profile.py).
     'retro-rewind': {'build': 'build/switch-fullapp-rr', 'translation': 'private/self-build/retro-rewind/translation',
                      'app': 'KartPad Retro Rewind', 'nro': 'kartpad-retro-rewind.nro', 'pgo': 'current-retro-rewind',
-                     'cpu_rewrites': True, 'variant': 'rr', 'payload': 'kartpad-retro-rewind.nro.zst',
+                     'variant': 'rr', 'payload': 'kartpad-retro-rewind.nro.zst',
                      'pgo_renderer': True},
 }
 
@@ -983,11 +983,10 @@ def pgo_name(ws, profile):
 def transform(run, profile):
     p = PROFILES[profile]
     tr = run.ws / p['translation']
-    if p['cpu_rewrites']:
-        run.python('optimize-translated-compares.py', tr, '--apply')
-        ex = tr / 'nonvolatile_reload_exemptions.json'
-        if ex.is_file():
-            run.python('elide-redundant-flushes.py', tr / 'build_shards', '--exemptions', ex)
+    run.python('optimize-translated-compares.py', tr, '--apply')
+    ex = tr / 'nonvolatile_reload_exemptions.json'
+    if ex.is_file():
+        run.python('elide-redundant-flushes.py', tr / 'build_shards', '--exemptions', ex)
     name = pgo_name(run.ws, profile)
     order = run.ws / 'private/pgo' / (name + '.order.ld') if name else None
     for s in TRANSFORM_PASSES:
@@ -995,9 +994,8 @@ def transform(run, profile):
             run.python(s + '.py', tr / 'build_shards', '--hot-order', order)
         else:
             run.python(s + '.py', tr / 'build_shards')
-    if p['cpu_rewrites']:
-        # Last: the passes above match the translator's original access text.
-        run.python('flat-guest-displacement.py', tr / 'build_shards')
+    # Last: the passes above match the translator's original access text.
+    run.python('flat-guest-displacement.py', tr / 'build_shards')
     keep_unchanged_mtimes(tr / 'build_shards', shard_build_key(run.ws, profile))
 
 
@@ -1104,7 +1102,8 @@ def cmake_configure_cmd(run, profile, bdir, tr):
            f'-DKARTPAD_SDL_SOURCE={fwd(ws / "ref/SDL")}', f'-DKARTPAD_SDL_BUILD={fwd(ws / "build/sdl-switch-vulkan")}',
            f'-DKARTPAD_AURORA_SOURCE={fwd(ws / "build/wiicompiled-fpscr/aurora-main")}',
            *pgo_args,
-           '-DKARTPAD_OUTLINE_SCALAR_FP=ON', '-DKARTPAD_THINLTO_SHARDS=OFF', '-DKARTPAD_THINLTO_JOBS=1',
+           '-DKARTPAD_OUTLINE_SCALAR_FP=ON', '-DKARTPAD_SPLIT_FUNCTIONS=ON',
+           '-DKARTPAD_THINLTO_SHARDS=OFF', '-DKARTPAD_THINLTO_JOBS=1',
            f'-DKARTPAD_APP_NAME={p["app"]}', f'-DKARTPAD_NRO_NAME={p["nro"]}',
            '-DFETCHCONTENT_FULLY_DISCONNECTED=ON', '-DFETCHCONTENT_QUIET=ON']
     for d in FETCH_DEPS:

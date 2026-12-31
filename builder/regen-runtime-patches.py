@@ -7,7 +7,7 @@ STAGED_DIR is the staged build/wiicompiled-fpscr to diff (default: this checkout
 private/perf's work folders keep their own).
 
 The staged sources under build/wiicompiled-fpscr are gitignored, so these patches are the only
-durable record of the KartPad changes made in them: every changed or new source file, diffed
+durable record of the KartPad changes made in them: every changed, new or deleted source file, diffed
 against the 2026-09-23 staged baseline (private/baseline-2026-09-23/sources.tar, extracted once
 to private/baseline-2026-09-23/tree). The baseline already includes the older
 wiicompiled-switch-*.patch files.
@@ -49,11 +49,12 @@ GROUPS = [
                          'runtime/include/wii_es_crypto.h']),
     ('runtime-audio', ['runtime/src/hle/audio/*', 'runtime/*/audio_backend.*', 'runtime/src/music_attenuation.cpp']),
     ('runtime-gx', ['runtime/src/hle/gx/*', 'runtime/include/gx_hle_thread.h', 'runtime/include/aurora_events.h',
-                    'runtime/include/gx_guest_write.h']),
+                    'runtime/include/gx_guest_write.h', 'runtime/include/gx_pipe.h',
+                    'runtime/include/hle/native_model_submit.h']),
     ('runtime-input', ['runtime/src/hle/input/*']),
     ('runtime-net', ['runtime/src/hle/net/*']),
     ('aurora-gx', ['aurora-main/lib/gx/*', 'aurora-main/lib/dolphin/gx/*', 'aurora-main/cmake/aurora_gx.cmake',
-                   'aurora-main/include/dolphin/gx/GXAurora.h']),
+                   'aurora-main/include/dolphin/gx/*']),
     ('aurora-graphics', ['aurora-main/lib/gfx/*', 'aurora-main/lib/webgpu/*', 'aurora-main/lib/switch/*',
                          'aurora-main/lib/sqlite_utils.hpp', 'aurora-main/lib/aurora.cpp', 'aurora-main/lib/window.cpp',
                          'aurora-main/lib/imgui.cpp', 'aurora-main/lib/imgui.hpp']),
@@ -72,20 +73,25 @@ def changed_files():
                 base = BASE / relative
                 if not base.exists() or base.read_bytes() != path.read_bytes():
                     changed.append(relative)
+            for path in sorted((BASE / top / sub).rglob('*')):  # deleted from the stage
+                relative = path.relative_to(BASE).as_posix()
+                if path.is_file() and path.name.endswith(EXTS) and not (CUR / relative).exists():
+                    changed.append(relative)
     return changed
 
 
 def file_diff(relative):
-    base = BASE / relative
+    base, cur = BASE / relative, CUR / relative
     result = subprocess.run(['diff', '-uN', '--label', 'a/' + relative if base.exists() else '/dev/null',
-                             '--label', 'b/' + relative, str(base) if base.exists() else os.devnull,
-                             str(CUR / relative)], capture_output=True)
+                             '--label', 'b/' + relative if cur.exists() else '/dev/null',
+                             str(base) if base.exists() else os.devnull,
+                             str(cur) if cur.exists() else os.devnull], capture_output=True)
     if result.returncode not in (0, 1):
         sys.exit(result.stderr.decode())
     # An explicit header keeps git apply --recount from reading the next file's header as part
     # of the previous hunk; LF only, because the Windows source mount mixes line endings.
-    header = f'diff --git a/{relative} b/{relative}\n' + ('' if base.exists() else 'new file mode 100644\n')
-    return header.encode() + result.stdout.replace(b'\r\n', b'\n')
+    kind = '' if base.exists() and cur.exists() else f"{'deleted' if base.exists() else 'new'} file mode 100644\n"
+    return f'diff --git a/{relative} b/{relative}\n{kind}'.encode() + result.stdout.replace(b'\r\n', b'\n')
 
 
 def main():

@@ -204,6 +204,7 @@ do_configure() {
     -DKARTPAD_SECTION_ORDER="${KARTPAD_SECTION_ORDER:-}" \
     -DKARTPAD_PGO_ALL="${KARTPAD_PGO_ALL:-OFF}" \
     -DKARTPAD_OUTLINE_SCALAR_FP="${KARTPAD_OUTLINE_SCALAR_FP}" \
+    -DKARTPAD_SPLIT_FUNCTIONS=ON \
     -DKARTPAD_THINLTO_SHARDS="$KARTPAD_THINLTO_SHARDS" \
     -DKARTPAD_THINLTO_JOBS="${KARTPAD_THINLTO_JOBS:-1}" \
     -DKARTPAD_APP_NAME="$app_name" \
@@ -264,13 +265,9 @@ apply_dvd_directory_index() {
 # calls, and the RR menu-model control-flow stitch (a no-op on base).
 #
 # CPU passes (KARTPAD_CPU_REWRITES): FP compare reuse, and blanking GPR flush stores made
-# redundant by the translator's reload elision (docs/PERF-B73-2026-10-14.md). They are on for
-# retro-rewind, whose builds were hardware-tested with them, and off for base: the tested base
-# NRO was built without them (docs/BASE-TRANSLATION-REGEN-2026-10-18.md).
+# redundant by the translator's reload elision (docs/PERF-B73-2026-10-14.md).
 do_transform() {
-  local cpu_rewrites_default=0
-  [[ "$profile" == "retro-rewind" ]] && cpu_rewrites_default=1
-  if [[ "${KARTPAD_CPU_REWRITES:-$cpu_rewrites_default}" == "1" ]]; then
+  if [[ "${KARTPAD_CPU_REWRITES:-1}" == "1" ]]; then
     python3 "$repo/builder/optimize-translated-compares.py" "$translation_dir" --apply
     if [[ -f "$translation_dir/nonvolatile_reload_exemptions.json" ]]; then
       python3 "$repo/builder/elide-redundant-flushes.py" "$translation_dir/build_shards" \
@@ -279,7 +276,7 @@ do_transform() {
       echo "flush elision: no reload exemption table in $translation_dir (pre-b73 translation); skipped"
     fi
   else
-    echo "CPU rewrites: off for $profile (KARTPAD_CPU_REWRITES=1 enables them)"
+    echo "CPU rewrites: off (KARTPAD_CPU_REWRITES=0)"
   fi
   python3 "$repo/builder/inject-scene-register-boundary.py" "$translation_dir/build_shards"
   python3 "$repo/builder/inject-archive-wait-checkpoint.py" "$translation_dir/build_shards"
@@ -294,7 +291,7 @@ do_transform() {
   # write-backs a boundary guard needs back (after the guard injectors above).
   python3 "$repo/builder/elide-call-lr-stores.py" "$translation_dir/build_shards"
   # CPU pass, last: the passes above match the translator's original access text.
-  if [[ "${KARTPAD_CPU_REWRITES:-$cpu_rewrites_default}" == "1" ]]; then
+  if [[ "${KARTPAD_CPU_REWRITES:-1}" == "1" ]]; then
     python3 "$repo/builder/flat-guest-displacement.py" "$translation_dir/build_shards"
   fi
 }

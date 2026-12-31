@@ -18,10 +18,6 @@ REGION=('800605C0','800606E0','80060980','800609E0','80060A60','800619C0',
         '800636C0','80063870','80063EE0','80063FE0','80064450','80064B30','80064FD0')
 CALL=re.compile(r'InvokeDirectCpu<0x([0-9A-Fa-f]{8})u>\(ctx\);')
 TRAIT=re.compile(r'MKW_TRANSLATED_TRAIT\(([0-9A-Fa-f]{8}),\s*(func_[0-9A-Fa-f]{8}),\s*(0x[0-9A-Fa-f]+u)\);')
-PURE=r'    r\d+(?:_[a-z0-9]+)* = [r0-9_a-z +*()|&~^<>\-]+;\n'
-BP=re.compile(r'    GX_HLE_FIFO_Write8\(static_cast<uint8_t>\((?P<opcode>r\d+)\)\);\n'
-              r'(?P<between>(?:'+PURE+r')*)'
-              r'    GX_HLE_FIFO_Write32\(static_cast<uint32_t>\((?P<word>r\d+)\)\);')
 
 def load_mask():
     spec=importlib.util.spec_from_file_location('capture_flat_base',Path(__file__).with_name('capture-flat-base.py'))
@@ -69,10 +65,10 @@ def generate(translation,output):
     logical=(Path(__file__).resolve().parents[1]/'switch/src/native_model_region.cpp').as_posix()
     lines=[f'#line 1 "{logical}"','#include "ppc_runtime.h"','#include "abi_bridge.h"']
     lines += [f'MKW_TRANSLATED_TRAIT({a}, {w}, {m});' for a,(w,m) in sorted(traits.items())]
-    lines+=['#include "hle/native_model_submit.h"','#include "hle/native_model_cache.h"',
+    lines+=['#include "hle/native_model_cache.h"',
             '#include <atomic>','#include <cstdio>','extern "C" bool MkwNativeModelRecording();','namespace {']
     lines += [f'__attribute__((always_inline)) inline void Model_{a}(CpuContext* MKW_RESTRICT ctx);' for a in REGION]
-    edges=sites=0
+    edges=0
     for address in REGION:
         code=sources[address]
         def inline(match):
@@ -90,18 +86,6 @@ def generate(translation,output):
                 return inline(re.match(CALL,'InvokeDirectCpu<0x'+match[1]+'u>(ctx);'))
             return match[2]+'(ctx);'
         code=static.sub(direct,code)
-        def submit(match):
-            nonlocal sites
-            prefix=code[:match.start()]
-            block=prefix.rfind('[[maybe_unused]]')
-            assigns=list(re.finditer(r'\b'+match['opcode']+r'\s*=\s*([^;]+);',prefix[block:]))
-            if not assigns or assigns[-1][1]!='97':return match[0]
-            since=prefix[block+assigns[-1].end():]
-            if 'goto ' in since or 'if (' in since:return match[0]
-            sites+=1
-            return ('    // Complete BP register: bypass byte serialization/ring parsing.\n'+
-                    match['between']+'    GX_HLE_SubmitBP(static_cast<uint32_t>('+match['word']+'));')
-        code=BP.sub(submit,code)
         lines += [f'__attribute__((always_inline)) inline void Model_{address}(CpuContext* MKW_RESTRICT ctx)',code]
     lines += ['bool RegionAvailable() {','    static std::atomic<uint8_t> cached{0};',
               '    const auto verdict = cached.load(std::memory_order_acquire);',
@@ -111,10 +95,10 @@ def generate(translation,output):
     lines += ['    if (published) cached.store(active ? 2 : 1, std::memory_order_release);','    return active;','}',
               'uint64_t accepted = 0, declined = 0;','} // namespace','#include "native_model_region_footer.inc"']
     output.write_text('\n'.join(lines)+'\n')
-    manifest={'functions':list(REGION),'inlined_static_edges':edges,'structured_bp_sites':sites,
+    manifest={'functions':list(REGION),'inlined_static_edges':edges,
               'native_texture_comparisons':False,'source_sha256':hashes}
     output.with_suffix('.json').write_text(json.dumps(manifest,indent=2)+'\n')
-    print(f'Generated private model region: {len(REGION)} functions, {edges} inline edges, {sites} BP sites')
+    print(f'Generated private model region: {len(REGION)} functions, {edges} inline edges')
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
