@@ -897,8 +897,7 @@ def _resolve_approved(manifest, override=None):
 
 
 def rr_inputs(run, spec):
-    """Code.pul from the chosen Retro Rewind update, and the live Retro-WFC payload checked
-    against the production signing key (the same checks as builder/translate-profile.py)."""
+    """Code.pul from the chosen Retro Rewind update."""
     work = run.ws / 'private/self-build/retro-rewind'
     zpath = download(spec['url'], run.t.dl / Path(urllib.parse.urlparse(spec['url']).path).name, spec['size'],
                      spec['sha256'], label=f'Retro Rewind {spec["version"]} update')
@@ -917,7 +916,13 @@ def rr_inputs(run, spec):
     code = pack / 'Binaries/Code.pul'
     if sha256_file(code) != spec['code_pul_sha256']:
         raise Failure('Retro Rewind Code.pul does not match the pinned version')
-    payload = work / 'payload.RMCPD00.bin'
+    return pack, code
+
+
+def rwfc_payload(run, spec):
+    """The live Retro-WFC payload, checked against the production signing key (the same check as
+    builder/translate-profile.py)."""
+    payload = run.ws / 'private/self-build/retro-rewind/payload.RMCPD00.bin'
     kept = run.t.dl / payload.name
     try:
         download(spec['payload_url'], payload, label='Retro-WFC payload')
@@ -934,13 +939,13 @@ def rr_inputs(run, spec):
     except Exception as e:
         raise Failure(f'Retro-WFC payload check failed: {e}')
     shutil.copyfile(payload, kept)
-    (work / 'payload-provenance.json').write_text(json.dumps(prov, indent=2), encoding='utf-8')
-    return pack, code, payload
+    payload.with_name('payload-provenance.json').write_text(json.dumps(prov, indent=2), encoding='utf-8')
+    return payload
 
 
-def translate_rr(run, jobs, spec):
+def translate_rr(run, jobs, spec, payload):
     ws = run.ws
-    root, code, payload = rr_inputs(run, spec)
+    root, code = rr_inputs(run, spec)
     work = ws / 'private/self-build/retro-rewind'
     out = work / 'translation'
     functions, metadata, base_dir, mod, shards = (out / 'functions', out / 'base_translation_output.json',
@@ -1505,11 +1510,13 @@ def main():
         def build_profile(profile, spec):
             key = game_key
             if profile == 'retro-rewind':
-                # A Retro Rewind update changes Code.pul: re-translate and rebuild just RR.
-                key += '|rr:' + spec['code_pul_sha256']
+                # A Retro Rewind update changes Code.pul, and Retro WFC's server changes its payload without one (its
+                # login then refuses the old payload): re-translate and rebuild just RR.
+                payload = rwfc_payload(run, spec)
+                key += f'|rr:{spec["code_pul_sha256"]}|wfc:{sha256_file(payload)}'
             if not state.done('translate-' + profile, key):
                 stage('translate-' + profile, f'Translating the game ({PROFILES[profile]["app"]})')
-                (translate_base(run, jobs) if profile == 'base' else translate_rr(run, jobs, spec))
+                (translate_base(run, jobs) if profile == 'base' else translate_rr(run, jobs, spec, payload))
                 stage('transform-' + profile, f'Applying source passes ({PROFILES[profile]["app"]})')
                 transform(run, profile)
                 state.mark('translate-' + profile, key)

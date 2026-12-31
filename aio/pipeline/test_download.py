@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert fetch(0, b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n') == \
         (urllib.error.HTTPError, 1), 'an answer is final, even an error'
 
-    # The Retro Rewind part of a build, with a stand-in for the signature check.
+    # The Retro Rewind inputs of a build, with a stand-in for the signature check.
     run = SimpleNamespace(ws=tmp / 'ws', t=SimpleNamespace(dl=tmp / 'downloads'))
     check = run.ws / 'ref/kartpad-main/builder/kartpad_builder/retro_rewind.py'
     check.parent.mkdir(parents=True)
@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def payload(drop, reply):
         with server(drop, reply) as url:
-            return result(lambda: kpnx_aio.rr_inputs(run, {**spec, 'payload_url': url})[2])
+            return result(lambda: kpnx_aio.rwfc_payload(run, {'payload_url': url}))
 
     assert payload(99, b'') is ConnectionResetError, 'no copy to fall back on'
     assert payload(0, ok(b'signed 1')) == b'signed 1'
