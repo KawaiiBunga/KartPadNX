@@ -173,6 +173,7 @@ class UpdateServiceImpl : public UpdateService {
                   const std::vector<std::string>& headers = {}) {
         FILE* fp = fopen(path.c_str(), "wb");
         if (!fp) return false;
+        setvbuf(fp, nullptr, _IOFBF, 1 << 20);
         Set(stage, 0.0f);
         m_showProgress = true;
         const long code = Http(url, "GET", nullptr, headers, nullptr, fp, 3600);
