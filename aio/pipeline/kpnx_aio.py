@@ -1199,7 +1199,12 @@ def pack_launcher(run, nros, out_dir, rr_version):
         p = PROFILES[profile]
         raw = nro.read_bytes()
         emit(progress='pack', item=p['app'], done=0, total=0)
-        comp = zstd_compress(raw)
+        cached = nro.with_suffix('.zst')
+        if not cached.is_file() or cached.stat().st_mtime <= nro.stat().st_mtime:
+            part = nro.with_suffix('.part')
+            part.write_bytes(zstd_compress(raw))
+            part.replace(cached)
+        comp = cached.read_bytes()
         (stage_dir / 'payload' / p['payload']).write_bytes(comp)
         stamp = re.search(rb'KARTPAD-BUILD [0-9]{4}-[0-9TZ:-]+', raw)
         entries.append({'variant': p['variant'], 'file': p['payload'], 'raw_size': len(raw),
